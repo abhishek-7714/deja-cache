@@ -7,11 +7,15 @@ import functools
 import hashlib
 import json
 import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
+from deja.guards import check
 from deja.normalize import normalize
+from deja.semantic import Semantic, VectorIndex, calibrate, pack
 from deja.store import Store
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -62,19 +66,28 @@ class Cache:
         is_negative: decides which values count as "nothing found".
         on_event: optional callback ``(event: dict) -> None`` for tracing/metrics.
         clock: time source (seconds); injectable for tests.
+        semantic: optional :class:`deja.Semantic` to also match questions that *mean* the same
+            (see :meth:`get_similar`). Start in shadow mode and run ``deja calibrate``.
     """
 
     def __init__(self, path: str = ":memory:", *, version: Any = None, ttl: float | None = None,
                  negative_ttl: float | None = DAY, max_entries: int = 10_000,
                  is_negative: Callable[[Any], bool] = default_is_negative,
                  on_event: Callable[[dict], None] | None = None,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 semantic: Semantic | None = None):
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
         self.store = Store(path)
         self.version = version
         self.ttl, self.negative_ttl, self.max_entries = ttl, negative_ttl, max_entries
         self.is_negative, self.on_event, self.clock = is_negative, on_event, clock
+        self.semantic = semantic
+        self._lock = threading.RLock()
+        self._indexes: dict[str, VectorIndex] = {}  # scope -> vectors, loaded on first use
+        self._seen_version = self.store.data_version()
+        # shadow mode: closest neighbour found at lookup, graded when the fresh value is set
+        self._pending: OrderedDict[tuple[str, str], dict] = OrderedDict()
 
     # ---- switches -------------------------------------------------------------------------
     @property
@@ -95,6 +108,7 @@ class Cache:
         self.store.set_meta("generation", str(new))
         with self.store.tx() as db:  # old-generation results can never match again: free space
             db.execute("DELETE FROM entries WHERE kind = 'result'")
+        self._forget_indexes()
         self._emit("bump", generation=new)
         return new
 
@@ -113,14 +127,95 @@ class Cache:
         return self._get("result", normalize(query), extra)
 
     def set(self, query: str, value: Any, *, extra: Any = None,
-            cost_ms: float | None = None) -> None:
+            cost_ms: float | None = None, vector: Sequence[float] | None = None) -> None:
         """Store ``value`` (must be JSON-serialisable). ``cost_ms`` = how long computing it took,
-        used to report time saved."""
+        used to report time saved.
+
+        ``vector`` (the query's embedding) makes this entry findable by meaning. Only fresh,
+        non-empty values are indexed: "nothing found" is never reused by meaning, since a
+        rephrasing might find something. In shadow mode, this is also where the neighbour found
+        by :meth:`get_similar` is graded against the fresh value.
+        """
         if not self.enabled:
             return
+        text = normalize(query)
         negative = self.is_negative(value)
         ttl = self.negative_ttl if negative else self.ttl
-        self._set("result", normalize(query), value, extra, cost_ms, ttl, negative)
+        sem = self._semantic_active()
+        blob = scope = None
+        if sem is not None and vector is not None:
+            scope = self._scope(extra)
+            self._grade(scope, text, value)
+            if not negative:
+                blob = pack(vector)
+        self._set("result", text, value, extra, cost_ms, ttl, negative, blob, scope)
+
+    # ---- meaning matches --------------------------------------------------------------------
+    def get_similar(self, query: str, vector: Sequence[float], *, extra: Any = None) -> Any:
+        """A cached value for a question that *means* the same as ``query``, or :data:`MISS`.
+
+        Call it after :meth:`get` missed, with the query's embedding (which you need for your own
+        search anyway). In ``"shadow"`` mode this always returns MISS but remembers the closest
+        cached question, so :meth:`set` can record whether reusing it would have been right.
+        In ``"on"`` mode it reuses when similarity >= threshold and no guard objects; the new
+        wording is then saved as an exact entry pointing at the original.
+        """
+        sem = self._semantic_active()
+        if sem is None:
+            return MISS
+        text, scope, blob = normalize(query), self._scope(extra), pack(vector)
+        found = self._nearest(scope, blob)
+        if found is None:
+            if sem.mode == "shadow":
+                self._remember(scope, text, {"sim": None})
+            return MISS
+        key, neighbour, sim, value, cost = found
+        guard = check(sem.guards, neighbour, text)
+        if sem.mode == "shadow":
+            self._remember(scope, text, {"sim": sim, "guard": guard, "neighbour": neighbour,
+                                         "value": value})
+            self._emit("shadow", query=text, neighbour=neighbour, sim=sim, guard=guard)
+            return MISS
+        if sim < (sem.threshold or 1.0) or guard:
+            self.store.add("misses:semantic", 1)
+            self._emit("miss", kind="semantic", query=text, sim=sim, guard=guard)
+            return MISS
+        now = self.clock()
+        with self.store.tx() as db:
+            db.execute("UPDATE entries SET last_used = ?, hits = hits + 1 WHERE key = ?",
+                       (now, key))
+        self._set("result", text, None, extra, cost, self.ttl, False, origin=key)
+        self.store.add("hits:semantic", 1)
+        if cost:
+            self.store.add("saved_ms", cost)
+        self._emit("hit", kind="semantic", query=text, neighbour=neighbour, sim=sim,
+                   saved_ms=cost)
+        return value
+
+    def shadow_log(self, model: str | None = None) -> list[dict]:
+        """Shadow-mode observations for one model (default: this cache's model)."""
+        model = model or (self.semantic.model if self.semantic else None)
+        sql = ("SELECT created, model, query, neighbour, sim, guard, negative, same "
+               "FROM shadow_log" + (" WHERE model = ?" if model else "") + " ORDER BY id")
+        names = ("created", "model", "query", "neighbour", "sim", "guard", "negative", "same")
+        rows = self.store.query(sql, (model,) if model else ())
+        return [dict(zip(names, r, strict=True)) for r in rows]
+
+    def calibrate(self, *, max_wrong: float = 0.01, confidence: float = 0.95,
+                  model: str | None = None, thresholds: Sequence[float] | None = None) -> dict:
+        """Suggest a threshold from shadow-mode observations (:func:`deja.semantic.calibrate`)."""
+        log = self.shadow_log(model)
+        for o in log:
+            o["same"] = bool(o["same"])
+        report = calibrate(log, max_wrong=max_wrong, confidence=confidence,
+                           thresholds=thresholds)
+        report["model"] = model or (self.semantic.model if self.semantic else None)
+        return report
+
+    def reset_shadow_log(self) -> int:
+        """Delete all shadow-mode observations (e.g. after changing what ``outcome`` means)."""
+        with self.store.tx() as db:
+            return db.execute("DELETE FROM shadow_log").rowcount
 
     def memoize(self, fn: F | None = None, *, key: Callable[..., Any] | None = None) -> Any:
         """Decorator: cache ``fn(query, *args, **kwargs)``.
@@ -195,6 +290,7 @@ class Cache:
         with self.store.tx() as db:
             n = db.execute("DELETE FROM entries").rowcount
             db.execute("DELETE FROM counters")
+        self._forget_indexes()
         return n
 
     def stats(self) -> dict[str, Any]:
@@ -203,8 +299,14 @@ class Cache:
         hits, misses = int(c.get("hits:result", 0)), int(c.get("misses:result", 0))
         e_hits, e_misses = int(c.get("hits:embedding", 0)), int(c.get("misses:embedding", 0))
         rows = dict(self.store.query("SELECT kind, COUNT(*) FROM entries GROUP BY kind"))
+        vectors = self.store.query("SELECT COUNT(*) FROM entries WHERE vector IS NOT NULL")[0][0]
+        shadow = self.store.query("SELECT COUNT(*) FROM shadow_log")[0][0]
         return {
             "hits": hits, "misses": misses,
+            "semantic_hits": int(c.get("hits:semantic", 0)),
+            "semantic_misses": int(c.get("misses:semantic", 0)),
+            "semantic_mode": self.semantic.mode if self.semantic else "off",
+            "vectors": vectors, "shadow_observations": shadow,
             "hit_rate": hits / (hits + misses) if hits + misses else 0.0,
             "embedding_hits": e_hits, "embedding_misses": e_misses,
             "saved_seconds": c.get("saved_ms", 0.0) / 1000,
@@ -224,7 +326,12 @@ class Cache:
     # ---- internals ------------------------------------------------------------------------
     def _get(self, kind: str, text: str, extra: Any) -> Any:
         key, now = self._key(kind, text, extra), self.clock()
-        rows = self.store.query("SELECT value, expires, cost_ms FROM entries WHERE key = ?", (key,))
+        rows = self.store.query("SELECT value, expires, cost_ms, origin FROM entries WHERE key = ?",
+                                (key,))
+        if rows and rows[0][3]:  # a borrowed wording: the answer lives in the original entry
+            original = self._live_row(rows[0][3], now)
+            rows = [(original[0], rows[0][1], rows[0][2], None)] if original else [
+                (None, now, None, None)]  # original gone: treat as expired
         if not rows or (rows[0][1] is not None and rows[0][1] <= now):
             if rows:  # expired
                 with self.store.tx() as db:
@@ -232,7 +339,7 @@ class Cache:
             self.store.add(f"misses:{kind}", 1)
             self._emit("miss", kind=kind, query=text)
             return MISS
-        value, _, cost = rows[0]
+        value, _, cost, _ = rows[0]
         with self.store.tx() as db:
             db.execute("UPDATE entries SET last_used = ?, hits = hits + 1 WHERE key = ?",
                        (now, key))
@@ -243,26 +350,105 @@ class Cache:
         return json.loads(value)
 
     def _set(self, kind: str, text: str, value: Any, extra: Any, cost_ms: float | None,
-             ttl: float | None, negative: bool) -> None:
+             ttl: float | None, negative: bool, vector: bytes | None = None,
+             scope: str | None = None, origin: str | None = None) -> None:
         try:
             blob = json.dumps(value, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise TypeError(f"deja stores JSON only; this value cannot be stored: {exc}") \
                 from exc
-        now = self.clock()
+        now, key = self.clock(), self._key(kind, text, extra)
         with self.store.tx() as db:
             db.execute(
                 "INSERT INTO entries(key, kind, query, value, negative, cost_ms, created,"
-                " last_used, expires) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET"
+                " last_used, expires, vector, scope, origin) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(key) DO UPDATE SET"
                 " value=excluded.value, negative=excluded.negative, cost_ms=excluded.cost_ms,"
-                " created=excluded.created, last_used=excluded.last_used, expires=excluded.expires",
-                (self._key(kind, text, extra), kind, text, blob, int(negative), cost_ms, now, now,
-                 None if ttl is None else now + ttl))
+                " created=excluded.created, last_used=excluded.last_used, expires=excluded.expires,"
+                " vector=excluded.vector, scope=excluded.scope, origin=excluded.origin",
+                (key, kind, text, blob, int(negative), cost_ms, now, now,
+                 None if ttl is None else now + ttl, vector, scope, origin))
             over = db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - self.max_entries
-            if over > 0:
+            if over > 0:  # evicted vectors go with their rows; lookups re-check rows by key
                 db.execute("DELETE FROM entries WHERE key IN (SELECT key FROM entries "
                            "ORDER BY last_used LIMIT ?)", (over,))
+        if vector is not None and scope is not None:
+            with self._lock:
+                index = self._indexes.get(scope)
+                if index is not None:
+                    index.add(key, text, vector)
         self._emit("store", kind=kind, query=text, negative=negative)
+
+    def _semantic_active(self) -> Semantic | None:
+        sem = self.semantic
+        return sem if sem is not None and sem.mode != "off" and self.enabled else None
+
+    def _scope(self, extra: Any) -> str:
+        """Entries may only be compared within one scope: same settings, data and model."""
+        assert self.semantic is not None
+        return fingerprint({"v": self.version, "g": self.generation, "x": extra,
+                            "m": self.semantic.model})
+
+    def _forget_indexes(self) -> None:
+        with self._lock:
+            self._indexes.clear()
+            self._pending.clear()
+
+    def _live_row(self, key: str, now: float) -> tuple | None:
+        rows = self.store.query("SELECT value, cost_ms, expires FROM entries WHERE key = ?",
+                                (key,))
+        if not rows or (rows[0][2] is not None and rows[0][2] <= now):
+            return None
+        return rows[0]
+
+    def _nearest(self, scope: str, blob: bytes) -> tuple | None:
+        """(key, cached question, similarity, value, cost_ms) of the closest live entry."""
+        for _attempt in range(2):
+            with self._lock:
+                seen = self.store.data_version()
+                if seen != self._seen_version:  # another process wrote: reload from disk
+                    self._indexes.clear()
+                    self._seen_version = seen
+                index = self._indexes.get(scope)
+                if index is None:
+                    rows = self.store.query(
+                        "SELECT key, query, vector FROM entries WHERE scope = ? AND "
+                        "vector IS NOT NULL AND kind = 'result'", (scope,))
+                    index = self._indexes[scope] = VectorIndex(rows)
+                found = index.nearest(blob)
+            if found is None:
+                return None
+            pos, sim = found
+            row = self._live_row(index.keys[pos], self.clock())
+            if row is not None:
+                return index.keys[pos], index.queries[pos], sim, json.loads(row[0]), row[1]
+            with self._lock:  # evicted or expired since loading: rebuild once and retry
+                self._indexes.pop(scope, None)
+        return None
+
+    def _remember(self, scope: str, text: str, observation: dict) -> None:
+        with self._lock:
+            self._pending[(scope, text)] = observation
+            self._pending.move_to_end((scope, text))
+            while len(self._pending) > 1000:  # lookups whose fresh value never arrived
+                self._pending.popitem(last=False)
+
+    def _grade(self, scope: str, text: str, value: Any) -> None:
+        """Shadow mode: was the neighbour's answer the same as this fresh one? Log it."""
+        assert self.semantic is not None
+        with self._lock:
+            obs = self._pending.pop((scope, text), None)
+        if obs is None:
+            return
+        sim = obs["sim"]
+        same = sim is not None and self.semantic.same(obs["value"], value)
+        keep_text = sim is not None and sim >= self.semantic.log_floor
+        with self.store.tx() as db:
+            db.execute("INSERT INTO shadow_log(created, model, query, neighbour, sim, guard, "
+                       "negative, same) VALUES(?,?,?,?,?,?,?,?)",
+                       (self.clock(), self.semantic.model, text,
+                        obs.get("neighbour") if keep_text else None, sim, obs.get("guard"),
+                        0, int(same)))
 
     def _emit(self, event: str, **data: Any) -> None:
         if self.on_event is not None:

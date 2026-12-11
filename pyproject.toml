@@ -1,6 +1,6 @@
 [project]
 name = "deja-cache"
-version = "0.1.0"
+version = "0.2.0"
 description = "A safe, plug-and-play cache for slow, repeated calls: searches, LLM prompts, paid APIs."
 readme = "README.md"
 license = "MIT"

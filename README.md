@@ -90,6 +90,7 @@ Safe to share across threads. Values must be JSON-serialisable.
 ```bash
 deja stats cache.db      # hits 120 · misses 300 · hit rate 29% · time saved 115.2 s
 deja inspect cache.db    # most-used entries, with how long each originally took
+deja calibrate cache.db  # suggest a meaning-match threshold from shadow mode
 deja clear cache.db
 ```
 
@@ -100,17 +101,64 @@ deja clear cache.db
 - **Paid or rate-limited APIs:** geocoding, translation, enrichment; `ttl=` keeps answers fresh.
 - **Notebooks and scripts:** re-run experiments without re-paying for every call.
 
-## Roadmap
+## Matching by meaning (v0.2, opt-in)
 
-deja v0.1 deliberately does **exact** matching only. Matching by *meaning* ("semantic caching")
-catches rephrased questions, but published tests show around 30% of such matches can be wrong with
-loose settings. It is planned, with safety built in:
+Exact matching misses rephrasings ("when did I fix my bike" / "when was my bike repaired").
+deja can also reuse answers for questions that *mean* the same, but a wrong match is silent, so
+it never does so until **your own traffic** has shown which setting is safe.
 
-- an opt-in meaning tier that refuses to run without a threshold you chose,
-- guards that reject matches differing in negation, numbers or names,
-- a `calibrate` command that picks the threshold from your own examples at an error rate you set,
-- a shadow mode that logs what the cache *would* have returned before you trust it,
-- an optional small local embedding model, so lookups need no network call.
+```python
+from deja import MISS, Cache, Semantic
+
+cache = Cache("cache.db", version=settings, semantic=Semantic(
+    mode="shadow",                  # off -> shadow -> on
+    model="voyage-4",               # vectors from different models are never compared
+    agrees=lambda cached, fresh: cached[:1] == fresh[:1],  # what "an acceptable reuse" means
+))
+
+def search(query):
+    hit = cache.get(query)                       # 1. exact repeat
+    if hit is not MISS:
+        return hit
+    vector = embed(query)                        # you need it for your search anyway
+    hit = cache.get_similar(query, vector)       # 2. same meaning (never hits in shadow mode)
+    if hit is not MISS:
+        return hit
+    result = run_search(vector)
+    cache.set(query, result, vector=vector)      # 3. stores it; in shadow mode, grades step 2
+    return result
+```
+
+**How to tune it**
+
+1. **Shadow mode.** On every miss deja finds the closest earlier question and, when your fresh
+   result arrives, records whether reusing it would have been acceptable (`agrees`). Answers
+   never change. Real traffic grades itself: no labelling.
+2. **`deja calibrate cache.db --max-wrong 0.02`** prints, for each setting, how often a reuse
+   would happen and how often it would have been wrong, and suggests the lowest setting whose
+   *cautious* error estimate (95% upper bound) is within your limit. With too little evidence it
+   says so instead of guessing; `--confidence 0.8` asks for less proof.
+3. **Turn it on**: `Semantic(mode="on", threshold=<suggested>, ...)`. A meaning hit is also saved
+   as an exact entry that *points* at the original, so it dies with it.
+
+**Choosing `agrees`.** Search results wobble when the same question is reworded. If `agrees`
+demands identical results, calibrate blames the cache for the search's own noise. A good rule
+for ranked results: "the cached top item is in the fresh top 3".
+
+**Safety rules built in**
+
+- No default threshold: it depends on your model (in our tests one model was safe at 0.94,
+  another needed 0.97).
+- "Nothing found" is never reused by meaning: a rephrasing might find something.
+- Guards veto close matches that differ in negation ("not", "without") or numbers ("2023" vs
+  "2024"). Add your own: `guards=[*DEFAULT_GUARDS, my_guard]`, where
+  `my_guard(earlier, new)` returns a reason to refuse or `None`.
+- Settings, data generation (`bump()`) and model are part of every vector's scope.
+- No dependencies: plain Python by default; NumPy is used automatically if installed.
+
+We tested a "names" guard too (refuse when an uncommon word changes). With a strong embedding
+model it cost ~45 good reuses per mistake prevented, and with a weak one it never beat simply
+raising the threshold, so it is not built in.
 
 ## Development
 
