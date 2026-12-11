@@ -40,6 +40,10 @@ class Semantic:
         guards: word checks that veto a match (see :mod:`deja.guards`).
         log_floor: shadow mode only records neighbours at least this similar, to keep the log
             small. Keep it below any threshold you might choose.
+        audit_rate: ``"on"`` mode only: share of meaning hits (0..1) to double-check. For those,
+            :meth:`Cache.wants_audit` is True: run your search anyway (e.g. in the background)
+            and pass the result to :meth:`Cache.set`, which logs whether the reuse was right.
+            Keeps evidence coming in after you switch on.
     """
 
     mode: str = "shadow"
@@ -49,6 +53,7 @@ class Semantic:
     agrees: Callable[[Any, Any], bool] | None = None
     guards: Sequence[Guard] = field(default_factory=lambda: DEFAULT_GUARDS)
     log_floor: float = 0.80
+    audit_rate: float = 0.0
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -56,6 +61,8 @@ class Semantic:
         if not self.model:
             raise ValueError("Semantic needs model=<embedding model name>, so vectors from "
                              "different models are never compared")
+        if not 0.0 <= self.audit_rate <= 1.0:
+            raise ValueError("audit_rate must be between 0 and 1")
         if self.mode == "on" and self.threshold is None:
             raise ValueError("mode='on' needs a threshold. Run in mode='shadow' first, then "
                              "`deja calibrate <cache file>` suggests one for your model and data")

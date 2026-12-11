@@ -258,3 +258,26 @@ def test_lower_confidence_suggests_with_less_proof():
     assert calibrate(obs, max_wrong=0.03, confidence=0.8)["suggested"] == 0.80
     with pytest.raises(ValueError):
         calibrate(obs, confidence=1.0)
+
+
+def test_audit_checks_up_on_real_reuses():
+    c = Cache(semantic=Semantic(mode="on", model="toy", threshold=0.95, outcome=top,
+                                audit_rate=1.0))
+    c.set("when did I fix my bike", ["doc-bike"], vector=BIKE)
+    assert c.get_similar("when was my bike repaired", BIKE_REWORDED) == ["doc-bike"]
+    assert c.wants_audit("when was my bike repaired")
+    c.set("when was my bike repaired", ["doc-shop"], vector=BIKE_REWORDED)  # fresh disagrees
+    [obs] = c.shadow_log()
+    assert obs["kind"] == "audit" and obs["same"] == 0
+    assert not c.wants_audit("when was my bike repaired")
+    assert c.get("when was my bike repaired") == ["doc-shop"]  # the fresh answer replaced it
+    assert c.stats()["vectors"] == 2
+
+
+def test_no_audit_by_default_and_bad_rate():
+    c = cache()
+    c.set("bike", ["doc"], vector=BIKE)
+    c.get_similar("my bike", BIKE_REWORDED)
+    assert not c.wants_audit("my bike")
+    with pytest.raises(ValueError, match="audit_rate"):
+        Semantic(model="m", audit_rate=2)

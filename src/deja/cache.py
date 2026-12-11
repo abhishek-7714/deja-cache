@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import os
+import random
 import threading
 import time
 from collections import OrderedDict
@@ -185,6 +186,9 @@ class Cache:
             db.execute("UPDATE entries SET last_used = ?, hits = hits + 1 WHERE key = ?",
                        (now, key))
         self._set("result", text, None, extra, cost, self.ttl, False, origin=key)
+        if sem.audit_rate and random.random() < sem.audit_rate:
+            self._remember(scope, text, {"sim": sim, "guard": guard, "neighbour": neighbour,
+                                         "value": value, "kind": "audit"})
         self.store.add("hits:semantic", 1)
         if cost:
             self.store.add("saved_ms", cost)
@@ -192,12 +196,22 @@ class Cache:
                    saved_ms=cost)
         return value
 
+    def wants_audit(self, query: str, *, extra: Any = None) -> bool:
+        """True right after :meth:`get_similar` served a meaning hit that was picked for a
+        check-up: run the real search and :meth:`set` its result to record whether it agreed."""
+        if self.semantic is None:
+            return False
+        with self._lock:
+            obs = self._pending.get((self._scope(extra), normalize(query)))
+        return bool(obs and obs.get("kind") == "audit")
+
     def shadow_log(self, model: str | None = None) -> list[dict]:
         """Shadow-mode observations for one model (default: this cache's model)."""
         model = model or (self.semantic.model if self.semantic else None)
-        sql = ("SELECT created, model, query, neighbour, sim, guard, negative, same "
+        sql = ("SELECT created, model, query, neighbour, sim, guard, negative, same, kind "
                "FROM shadow_log" + (" WHERE model = ?" if model else "") + " ORDER BY id")
-        names = ("created", "model", "query", "neighbour", "sim", "guard", "negative", "same")
+        names = ("created", "model", "query", "neighbour", "sim", "guard", "negative", "same",
+                 "kind")
         rows = self.store.query(sql, (model,) if model else ())
         return [dict(zip(names, r, strict=True)) for r in rows]
 
@@ -445,10 +459,10 @@ class Cache:
         keep_text = sim is not None and sim >= self.semantic.log_floor
         with self.store.tx() as db:
             db.execute("INSERT INTO shadow_log(created, model, query, neighbour, sim, guard, "
-                       "negative, same) VALUES(?,?,?,?,?,?,?,?)",
+                       "negative, same, kind) VALUES(?,?,?,?,?,?,?,?,?)",
                        (self.clock(), self.semantic.model, text,
                         obs.get("neighbour") if keep_text else None, sim, obs.get("guard"),
-                        0, int(same)))
+                        0, int(same), obs.get("kind", "shadow")))
 
     def _emit(self, event: str, **data: Any) -> None:
         if self.on_event is not None:

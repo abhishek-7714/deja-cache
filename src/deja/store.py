@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS shadow_log (
     sim        REAL,
     guard      TEXT,                   -- a guard's reason to refuse, if any
     negative   INTEGER NOT NULL DEFAULT 0,
-    same       INTEGER NOT NULL        -- would reuse have given the same answer?
+    same       INTEGER NOT NULL,       -- would reuse have given the same answer?
+    kind       TEXT NOT NULL DEFAULT 'shadow'  -- 'shadow' (watch only) or 'audit' (a real reuse)
 );
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value REAL NOT NULL DEFAULT 0);
@@ -59,6 +60,10 @@ class Store:
             for name, kind in (("vector", "BLOB"), ("scope", "TEXT"), ("origin", "TEXT")):
                 if name not in cols:
                     self._db.execute(f"ALTER TABLE entries ADD COLUMN {name} {kind}")
+        log_cols = {r[1] for r in self._db.execute("PRAGMA table_info(shadow_log)")}
+        if log_cols and "kind" not in log_cols:
+            self._db.execute("ALTER TABLE shadow_log ADD COLUMN kind TEXT NOT NULL "
+                             "DEFAULT 'shadow'")
 
     def data_version(self) -> int:
         """Changes when *another* connection commits: tells us to reload in-memory indexes."""
