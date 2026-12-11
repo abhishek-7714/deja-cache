@@ -12,6 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, TypeVar
 
 from deja.guards import check
@@ -89,6 +90,8 @@ class Cache:
         self._seen_version = self.store.data_version()
         # shadow mode: closest neighbour found at lookup, graded when the fresh value is set
         self._pending: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self._pool: ThreadPoolExecutor | None = None  # background rewording, started on demand
+        self._jobs: set[Future] = set()
 
     # ---- switches -------------------------------------------------------------------------
     @property
@@ -150,6 +153,14 @@ class Cache:
             if not negative:
                 blob = pack(vector)
         self._set("result", text, value, extra, cost_ms, ttl, negative, blob, scope)
+        if blob is not None and sem is not None and sem.reword is not None:
+            self._reword_later(sem, query, text, extra, scope, cost_ms)
+
+    def wait(self) -> None:
+        """Block until background rewording (see ``Semantic(reword=...)``) has finished."""
+        while self._jobs:
+            for job in list(self._jobs):
+                job.result()
 
     # ---- meaning matches --------------------------------------------------------------------
     def get_similar(self, query: str, vector: Sequence[float], *, extra: Any = None) -> Any:
@@ -320,6 +331,9 @@ class Cache:
             "semantic_hits": int(c.get("hits:semantic", 0)),
             "semantic_misses": int(c.get("misses:semantic", 0)),
             "semantic_mode": self.semantic.mode if self.semantic else "off",
+            "rewordings_kept": int(c.get("rewordings:kept", 0)),
+            "rewordings_dropped": int(c.get("rewordings:dropped", 0)),
+            "reword_errors": int(c.get("errors:reword", 0)),
             "vectors": vectors, "shadow_observations": shadow,
             "hit_rate": hits / (hits + misses) if hits + misses else 0.0,
             "embedding_hits": e_hits, "embedding_misses": e_misses,
@@ -329,6 +343,9 @@ class Cache:
         }
 
     def close(self) -> None:
+        self.wait()
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
         self.store.close()
 
     def __enter__(self) -> Cache:
@@ -409,11 +426,68 @@ class Cache:
             self._pending.clear()
 
     def _live_row(self, key: str, now: float) -> tuple | None:
-        rows = self.store.query("SELECT value, cost_ms, expires FROM entries WHERE key = ?",
-                                (key,))
-        if not rows or (rows[0][2] is not None and rows[0][2] <= now):
-            return None
-        return rows[0]
+        """(value, cost_ms, expires, key) of a live entry; a pointer is followed to its
+        original, whose key is returned."""
+        for _hop in range(2):
+            rows = self.store.query(
+                "SELECT value, cost_ms, expires, origin FROM entries WHERE key = ?", (key,))
+            if not rows or (rows[0][2] is not None and rows[0][2] <= now):
+                return None
+            if not rows[0][3]:
+                return (*rows[0][:3], key)
+            key = rows[0][3]
+        return None
+
+    def _reword_later(self, sem: Semantic, query: str, text: str, extra: Any, scope: str,
+                      cost_ms: float | None) -> None:
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(2, thread_name_prefix="deja-reword")
+            job = self._pool.submit(self._reword, sem, query, text, extra, scope, cost_ms)
+            self._jobs.add(job)
+        job.add_done_callback(self._jobs.discard)
+
+    def _reword(self, sem: Semantic, query: str, text: str, extra: Any, scope: str,
+                cost_ms: float | None) -> None:
+        """Store guard-passing rewordings of ``text`` as findable pointers to its answer."""
+        origin = self._key("result", text, extra)
+        try:
+            raw = list(sem.reword(query))
+        except Exception as exc:
+            self.store.add("errors:reword", 1)
+            self._emit("reword_error", query=text, error=f"{type(exc).__name__}: {exc}")
+            return
+        keep: list[str] = []
+        for wording in raw:
+            w = normalize(str(wording))
+            if not w or w == text or w in keep:
+                continue
+            if check(sem.guards, text, w):
+                self.store.add("rewordings:dropped", 1)
+                continue
+            if self.store.query("SELECT 1 FROM entries WHERE key = ?",
+                                (self._key("result", w, extra),)):
+                continue  # never overwrite an answer of its own
+            keep.append(w)
+        keep = keep[:sem.max_rewordings]
+        if not keep:
+            return
+        assert sem.embed is not None
+        try:
+            vectors = list(sem.embed(keep))
+            if len(vectors) != len(keep):
+                raise ValueError(f"embed returned {len(vectors)} vectors for {len(keep)} texts")
+        except Exception as exc:
+            self.store.add("errors:reword", 1)
+            self._emit("reword_error", query=text, error=f"{type(exc).__name__}: {exc}")
+            return
+        if self._live_row(origin, self.clock()) is None:
+            return  # the answer went away meanwhile
+        for w, vector in zip(keep, vectors, strict=True):
+            self._set("result", w, None, extra, cost_ms, self.ttl, False, pack(vector), scope,
+                      origin=origin)
+        self.store.add("rewordings:kept", len(keep))
+        self._emit("reworded", query=text, kept=keep)
 
     def _nearest(self, scope: str, blob: bytes) -> tuple | None:
         """(key, cached question, similarity, value, cost_ms) of the closest live entry."""
@@ -435,7 +509,7 @@ class Cache:
             pos, sim = found
             row = self._live_row(index.keys[pos], self.clock())
             if row is not None:
-                return index.keys[pos], index.queries[pos], sim, json.loads(row[0]), row[1]
+                return row[3], index.queries[pos], sim, json.loads(row[0]), row[1]
             with self._lock:  # evicted or expired since loading: rebuild once and retry
                 self._indexes.pop(scope, None)
         return None

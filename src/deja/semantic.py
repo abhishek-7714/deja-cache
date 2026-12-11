@@ -44,6 +44,14 @@ class Semantic:
             :meth:`Cache.wants_audit` is True: run your search anyway (e.g. in the background)
             and pass the result to :meth:`Cache.set`, which logs whether the reuse was right.
             Keeps evidence coming in after you switch on.
+        reword: optional ``reword(question) -> list of rewordings``, e.g. from an LLM (see
+            :func:`deja.extras.claude_reworder`). After a fresh answer is saved, deja rewords the
+            question in the background, drops rewordings a guard objects to, and stores the rest
+            as extra ways to find that answer. Costs one call per *new* answer, never per
+            question asked. Needs ``embed``.
+        embed: ``embed(list of texts) -> list of vectors``, the same model as ``model``. Used
+            only to index rewordings.
+        max_rewordings: at most this many rewordings are kept per answer.
     """
 
     mode: str = "shadow"
@@ -54,6 +62,9 @@ class Semantic:
     guards: Sequence[Guard] = field(default_factory=lambda: DEFAULT_GUARDS)
     log_floor: float = 0.80
     audit_rate: float = 0.0
+    reword: Callable[[str], Sequence[str]] | None = None
+    embed: Callable[[list[str]], Sequence[Sequence[float]]] | None = None
+    max_rewordings: int = 4
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -63,6 +74,11 @@ class Semantic:
                              "different models are never compared")
         if not 0.0 <= self.audit_rate <= 1.0:
             raise ValueError("audit_rate must be between 0 and 1")
+        if self.reword is not None and self.embed is None:
+            raise ValueError("reword= needs embed=<function texts -> vectors> (same model), so "
+                             "the rewordings can be found by meaning")
+        if self.max_rewordings < 0:
+            raise ValueError("max_rewordings must be 0 or more")
         if self.mode == "on" and self.threshold is None:
             raise ValueError("mode='on' needs a threshold. Run in mode='shadow' first, then "
                              "`deja calibrate <cache file>` suggests one for your model and data")

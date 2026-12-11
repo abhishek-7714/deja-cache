@@ -1,0 +1,3 @@
+# Python 3.12.14. Tool: https://github.com/shubhambaghel34/semanticcache @ c7de759 (package "semantic-cache" 0.3.0),
+# installed with `uv pip install ./semanticcache numpy`
+numpy==2.5.5

@@ -1,0 +1,12 @@
+"""One adapter per semantic-cache tool, all with the same shape.
+
+Each module defines:
+    NAME      short tool name
+    VARIANTS  {setting name: options passed to make()}, e.g. guards on / off
+    make(threshold, workdir=None, **options) -> object with
+        lookup(query, vector) -> list[str] | None     (None = miss; [] = served "nothing found")
+        insert(query, value, vector) -> None
+        close() -> None                               (optional)
+``threshold`` is a cosine similarity; each adapter converts it to the tool's own unit.
+Optional: native(cosine) -> the tool's own number (for reporting), SWEEP (other sweep values).
+"""

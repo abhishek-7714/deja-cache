@@ -1,0 +1,14 @@
+# Python 3.12.14. gptcache tries to `pip install` missing libraries at run time; sqlalchemy was
+# installed up front so that never happens.
+cachetools==8.0.5
+certifi==2026.11.20
+charset-normalizer==3.5.3
+faiss-cpu==1.16.1
+gptcache==0.1.44
+idna==3.22
+numpy==2.5.5
+packaging==26.4
+requests==2.34.2
+sqlalchemy==2.1.10
+typing-extensions==4.16.0
+urllib3==2.8.0

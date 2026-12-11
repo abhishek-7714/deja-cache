@@ -1,0 +1,2 @@
+# env used: Python 3.12.14 ; deja-cache 0.2.0 installed from the local repo (non-editable copy)
+numpy==2.5.5

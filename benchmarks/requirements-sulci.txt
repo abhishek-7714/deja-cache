@@ -1,0 +1,11 @@
+# Python 3.12.14. Installed as plain `sulci` (NOT `sulci[sqlite]`): that extra only adds
+# sentence-transformers, which pulls torch (~GBs) and is unused with precomputed vectors.
+sulci==1.9.0
+numpy==2.5.5
+anyio==4.16.0
+certifi==2026.11.20
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.29.0
+idna==3.22
+typing-extensions==4.16.0

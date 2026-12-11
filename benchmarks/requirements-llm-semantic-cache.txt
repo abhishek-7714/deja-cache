@@ -1,0 +1,3 @@
+# Python >= 3.11 (ran on 3.12.14). Tool: https://github.com/lucioduran/llm-semantic-cache @ 78efb52757165a2f1dc5cc2f76197317b853643a,
+# not packaged: put the clone on PYTHONPATH. Standard library only; numpy is for the runner.
+numpy==2.5.5

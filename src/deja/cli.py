@@ -46,6 +46,10 @@ def main(argv: list[str] | None = None) -> int:
                       f" · data generation {s['generation']}")
                 print(f"meaning matches: {s['semantic_hits']} reused · {s['vectors']} questions "
                       f"indexed · {s['shadow_observations']} shadow observations")
+                if s["rewordings_kept"] or s["reword_errors"]:
+                    print(f"rewordings: {s['rewordings_kept']} stored · "
+                          f"{s['rewordings_dropped']} dropped by guards · "
+                          f"{s['reword_errors']} errors")
         elif args.cmd == "calibrate":
             return _calibrate(cache, args)
         elif args.cmd == "inspect":

@@ -5,6 +5,8 @@ Add three lines; repeated questions come back in under a millisecond, and you ne
 
 ```bash
 pip install deja-cache        # or: uv add deja-cache
+pip install "deja-cache[fast]"     # optional: NumPy, faster meaning matches on big caches
+pip install "deja-cache[claude]"   # optional: ready-made Claude reworder (see below)
 ```
 
 ```python
@@ -159,6 +161,63 @@ for ranked results: "the cached top item is in the fresh top 3".
 We tested a "names" guard too (refuse when an uncommon word changes). With a strong embedding
 model it cost ~45 good reuses per mistake prevented, and with a weak one it never beat simply
 raising the threshold, so it is not built in.
+
+## Rewording after asking (v0.3, opt-in)
+
+People ask the same thing in many ways. With `reword=`, each time a **new** answer is saved deja
+asks a model for a few careful rewordings of the question, in the background, and stores those
+that pass the guards as extra ways to find that answer. Later wordings then land close to one
+of them.
+
+```python
+from deja import Cache, Semantic
+from deja.extras import claude_reworder      # pip install "deja-cache[claude]"
+
+cache = Cache("cache.db", semantic=Semantic(
+    mode="shadow", model="my-embedder",
+    embed=my_embed,                  # texts -> vectors, the same model you search with
+    reword=claude_reworder(),        # or any function: question -> list of rewordings
+))
+```
+
+- **No wait for your users.** `set()` returns at once; the rewording runs on a background thread.
+  (`cache.wait()` blocks until it is done, handy in scripts and tests.)
+- **One model call per new answer, never per question.** Rewording every incoming question
+  instead cost us 1.7 s per question and caught fewer rewordings.
+- **Same safety rules.** Rewordings that change a negation or a number are dropped; "nothing
+  found" is never reworded; rewordings point at their answer and die with it; shadow mode and
+  `calibrate` measure them like everything else. A failing reworder never breaks `set()`.
+- `deja stats` shows how many rewordings were stored and dropped.
+
+Measured on 500 live searches (100 questions, each asked again with different capitals and
+punctuation, reworded twice, and paired with one trick question):
+
+| | No cache | Cache (exact + meaning, 0.90) | Cache + rewording |
+|---|---|---|---|
+| Total time | 515 s | 332 s | 325 s |
+| Rewordings answered from the cache (of 200) | 0 | 54 | **70** |
+| Answers contradicting a fresh search | — | 8 | 8 |
+| Trick questions with a changed "not" or number reused | — | 0 | 0 |
+
+Rewording is worth it when people often re-ask in their own words (support bots, shared search);
+for a single user the gain is modest.
+
+## How it compares
+
+Same vectors and the same 1,710 replayed questions for every tool, offline (harness in
+[`benchmarks/`](benchmarks/)). Rephrasings answered from the cache while at most 2% of reused
+answers were wrong:
+
+| Tool | Rephrasings reused (≤2% wrong) | Reuses "nothing found"? | Lookup p50 |
+|---|---|---|---|
+| **deja** | **158** | no | 0.23 ms |
+| sulci | 46 | yes | 49 ms |
+| llm-semantic-cache | 46 | yes | 91 ms |
+| semanticcache | 44 | yes | 0.13 ms |
+| GPTCache | 22 | yes | 1.02 ms |
+
+Allow 5% wrong answers and the tools end up close (43–49% of rephrasings). deja's lead is in
+staying safe. Your data will differ: run shadow mode and `deja calibrate` on your own traffic.
 
 ## Development
 

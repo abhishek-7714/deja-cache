@@ -1,6 +1,6 @@
 [project]
 name = "deja-cache"
-version = "0.2.0"
+version = "0.3.0"
 description = "A safe, plug-and-play cache for slow, repeated calls: searches, LLM prompts, paid APIs."
 readme = "README.md"
 license = "MIT"
@@ -12,7 +12,17 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/abhishek-7714/deja-cache"
+Issues = "https://github.com/abhishek-7714/deja-cache/issues"
+Changelog = "https://github.com/abhishek-7714/deja-cache/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+fast = ["numpy>=1.24"]
+claude = ["anthropic>=2.0"]
 
 [project.scripts]
 deja = "deja.cli:main"
