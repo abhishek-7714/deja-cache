@@ -19,3 +19,9 @@ Ground rules:
 
 Found a wrong reuse? Please open an issue with the two questions (made up if the real ones are
 private), the similarity, and your embedding model.
+
+## Releasing (maintainers)
+
+1. Bump `version` in `pyproject.toml` and `src/deja/__init__.py`, add a `CHANGELOG.md` entry.
+2. `git tag v<version> && git push origin v<version>`: the `publish` workflow tests, builds and
+   uploads to PyPI with trusted publishing (no tokens).
