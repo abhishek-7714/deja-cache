@@ -50,6 +50,7 @@ from vcache import (  # noqa: E402  (after the placeholders)
 NAME = "vcache"
 VARIANTS: dict[str, dict] = {"default": {}}
 SWEEP = (0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.12)  # delta: vCache's target error rate
+SETTING = "delta"
 CHECK_UNITS = False
 NEEDS_FRESH = True
 

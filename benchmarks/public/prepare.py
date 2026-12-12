@@ -17,10 +17,10 @@ labels only within a row, so two cousins from different rows have no known relat
 ``--one-per-family`` there: every row links its two texts into a family (either label), and at
 most one pair per family is sampled, so any match across pairs is between unrelated sentences.
 
-Sampling is seeded and keeps every text unique (no base or variant appears twice, and no variant
-equals a base after lower-casing), so exact-match lookups cannot cheat. Vectors come from a local
-open model (default BAAI/bge-small-en-v1.5 via fastembed), so anyone can rebuild the same files
-without an API key. Needs: ``pip install fastembed``.
+Sampling is seeded and keeps every text unique (no two sampled texts are equal after deja's own
+normalisation: Unicode form, case, spaces, trailing ``?!.``), so exact-match lookups cannot cheat.
+Vectors come from a local open model (default BAAI/bge-small-en-v1.5 via fastembed), so anyone
+can rebuild the same files without an API key. Needs: ``pip install fastembed``.
 
 Input formats (tab-separated, header row):
     qqp:  id  qid1  qid2  question1  question2  is_duplicate   (GLUE QQP-clean, dev.tsv)
@@ -33,7 +33,9 @@ import argparse
 import csv
 import json
 import random
+import re
 import sys
+import unicodedata
 from pathlib import Path
 
 COLUMNS = {"qqp": ("question1", "question2", "is_duplicate"),
@@ -57,6 +59,17 @@ def read_pairs(dataset: str, path: Path) -> list[tuple[str, str, bool]]:
 
 def key(text: str) -> str:
     return " ".join(text.lower().split())
+
+
+_SPACE = re.compile(r"\s+")
+_TRAILING = re.compile(r"[\s?!.]+$")
+
+
+def exact_form(text: str) -> str:
+    """Mirrors ``deja.normalize.normalize`` (copied, since deja may not be installed here): two
+    texts with the same exact form are an exact hit for deja, not a meaning match."""
+    text = _SPACE.sub(" ", unicodedata.normalize("NFKC", text).casefold()).strip()
+    return _TRAILING.sub("", text)
 
 
 class Groups:
@@ -85,11 +98,15 @@ def sample(pairs: list[tuple[str, str, bool]], per_label: int, seed: int, groups
     order = pairs[:]
     rng.shuffle(order)
     seen: set[str] = set()
+    seen_exact: set[str] = set()  # deja's exact form of every sampled text
     picked: dict[bool, list] = {True: [], False: []}
     for a, b, dup in order:
         ka, kb = key(a), key(b)
+        ea, eb = exact_form(a), exact_form(b)
         if ka == kb or ka in seen or kb in seen or len(picked[dup]) >= per_label:
             continue
+        if ea == eb or ea in seen_exact or eb in seen_exact:
+            continue  # an exact hit for deja once normalised, not a meaning match
         if not dup and groups.find(ka) == groups.find(kb):
             continue  # labelled different here, but the same through other labels
         if families is not None:
@@ -98,6 +115,7 @@ def sample(pairs: list[tuple[str, str, bool]], per_label: int, seed: int, groups
                 continue  # a cousin of an earlier pair: their relation is unlabelled
             used.add(fam)
         seen.update((ka, kb))
+        seen_exact.update((ea, eb))
         picked[dup].append((a, b, dup))
         if all(len(v) >= per_label for v in picked.values()):
             break

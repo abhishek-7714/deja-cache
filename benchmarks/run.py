@@ -198,11 +198,18 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     adapter = importlib.import_module(f"adapters.{args.tool}")
     sweep = tuple(args.thresholds) if args.thresholds else getattr(adapter, "SWEEP", COSINE_SWEEP)
+    setting = getattr(adapter, "SETTING", "cosine")  # what ``threshold`` means in the results
 
+    failed = False
     for name, options in adapter.VARIANTS.items():
         problems = self_test(adapter, options) if getattr(adapter, "CHECK_UNITS", True) else []
         print(f"[{args.tool}/{name}] unit self-test: {problems if problems else 'ok'}",
               flush=True)
+        failed = failed or bool(problems)
+    if failed:  # a wrong threshold conversion would make every number below meaningless
+        print(f"[{args.tool}] unit self-test failed: no sweep run, no results written",
+              file=sys.stderr, flush=True)
+        return 1
     if args.self_test_only:
         return 0
 
@@ -214,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
                 cache = adapter.make(thr, workdir=tmp, **options)
                 res = replay(cache, items, getattr(adapter, "NEEDS_FRESH", False))
                 getattr(cache, "close", lambda: None)()
-            res.update(tool=args.tool, variant=name, threshold=thr,
+            res.update(tool=args.tool, variant=name, setting=setting, threshold=thr,
                        native=getattr(adapter, "native", lambda t: t)(thr))
             runs.append(res)
             print(f"[{args.tool}/{name}] thr={thr}: reused {res['reused']} "

@@ -9,6 +9,7 @@ Each module defines:
         close() -> None                               (optional)
 ``threshold`` is a cosine similarity; each adapter converts it to the tool's own unit.
 Optional: native(cosine) -> the tool's own number (for reporting), SWEEP (other sweep values).
+Optional: SETTING, the name of what SWEEP sweeps when it is not a cosine (default "cosine").
 Optional: CHECK_UNITS = False (skip the cosine self-test), NEEDS_FRESH = True (lookup gets a
 third argument, the fresh value, for tools that call the backend themselves, e.g. vCache).
 """

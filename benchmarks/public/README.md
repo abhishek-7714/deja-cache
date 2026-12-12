@@ -11,7 +11,9 @@ datasets, so anyone can rebuild it and check the numbers.
 ## How a test set is built (`prepare.py`)
 
 - QQP: 1,000 duplicate and 1,000 non-duplicate pairs. PAWS: 700 and 700 (one pair per family,
-  see below). Seed 7. Every text is used once, so an exact-match lookup can never cheat.
+  see below). Seed 7. Every text is used once, and no two sampled texts are equal after deja's
+  normalisation (Unicode form, case, spaces, trailing `?!.`), so an exact-match lookup can never
+  cheat.
 - The first text of each pair is stored; the second is the later lookup.
 - **Answers are groups, not pairs.** Popular questions recur across many pairs, so every
   duplicate label in the label files joins its two texts into one group, also through chains
