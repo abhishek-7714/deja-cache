@@ -85,7 +85,15 @@ def _is_one_block_move(a: list[str], b: list[str]) -> bool:
 def word_order_guard(earlier: str, new: str) -> str | None:
     """Refuse when the shared words swap places ("did Alice beat Bob" vs "did Bob beat Alice",
     "from Delhi to Pune" vs "from Pune to Delhi"). Moving one phrase as a whole is allowed.
-    Words that only one question has are ignored here; other guards and the score judge those."""
+    Words that only one question has are ignored here; other guards and the score judge those.
+
+    Known limits (by design, it only looks at word positions):
+    - Two adjacent shared words trading places, with nothing else shared to anchor them, look
+      like one word that moved, so they are allowed: "convert USD EUR" vs "convert EUR USD".
+      Role words help: "convert USD to EUR" vs "convert EUR to USD" is refused.
+    - Pronouns are filler words here, so "did he call her" vs "did she call him" is allowed.
+    - A repeated word counts at its first place only.
+    """
     a, b = _ordered_words(earlier), _ordered_words(new)
     shared = set(a) & set(b)
     a = [w for w in a if w in shared]

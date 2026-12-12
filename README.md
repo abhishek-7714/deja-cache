@@ -175,7 +175,10 @@ while allowing one phrase moved as a whole ("in 2010 he moved to Paris" vs "he m
 (routes, comparisons, "A vs B"). On PAWS, a public word-swap test set, it cut wrong reuses at 0.94
 from 49.6% to 16.4%; on QQP it cost almost nothing (351 -> 350 rewordings reused). On our own
 test set it also cut wrong reuses (1.4% -> 0.4%) but gave up 23% of good reuses, because people
-often shuffle words when they re-ask. So it is not on by default.
+often shuffle words when they re-ask. So it is not on by default. It only looks at word
+positions, so two neighbouring words that trade places with nothing else shared ("convert USD
+EUR" vs "convert EUR USD") and pronoun swaps ("did he call her" vs "did she call him") get
+through; role words help ("convert USD to EUR" vs "convert EUR to USD" is refused).
 
 ## Rewording after asking (v0.3, opt-in)
 

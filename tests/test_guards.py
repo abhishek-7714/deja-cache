@@ -1,10 +1,10 @@
-"""word_order_guard: swaps are refused, a phrase moved as a whole is allowed."""
+"""Guards: negation, numbers, and word order (swaps refused, a moved phrase allowed)."""
 
 import time
 
 import pytest
 
-from deja import word_order_guard
+from deja import negation_guard, number_guard, word_order_guard
 from deja.guards import _is_one_block_move
 
 SWAPS = [
@@ -12,6 +12,8 @@ SWAPS = [
     ("flights from Delhi to Pune", "flights from Pune to Delhi"),
     ("is gold heavier than lead", "is lead heavier than gold"),
     ("convert dollars to euros", "convert euros to dollars"),
+    ("convert USD to EUR", "convert EUR to USD"),  # role word "to" anchors the swap
+    ("flights from New York to Los Angeles", "flights from Los Angeles to New York"),
 ]
 ALLOWED = [
     ("in 2010 he moved to Paris", "he moved to Paris in 2010"),  # one phrase moved
@@ -20,6 +22,9 @@ ALLOWED = [
     ("when did I fix my bike", "When did I fix my bike?"),  # identical words
     ("kite tail length", "best kite tail length for beginners"),  # extra words only
     ("", ""),
+    ("", "kite tail length"),
+    ("what is it", "is it what"),  # filler words only: nothing to compare
+    ("don\u2019t fix the bike chain", "don't fix the bike chain"),  # curly apostrophe
 ]
 
 
@@ -76,3 +81,37 @@ def test_long_prompts_are_fast(new, expected):
 ])
 def test_is_one_block_move(a, b, expected):
     assert _is_one_block_move(a, b) is expected
+
+
+# Known limits, pinned so a change in behaviour is a deliberate choice (see the docstring).
+@pytest.mark.parametrize(("earlier", "new"), [
+    ("convert USD EUR", "convert EUR USD"),  # two neighbours trade places, nothing anchors them
+    ("did he call her", "did she call him"),  # pronouns are filler words
+])
+def test_known_limits_are_allowed(earlier, new):
+    assert word_order_guard(earlier, new) is None
+
+
+def test_repeated_word_counts_at_its_first_place():
+    long_one, short_one = "Bob beat Alice and Alice beat Bob", "Alice beat Bob"
+    assert word_order_guard(long_one, short_one) == "word order"
+    assert word_order_guard(short_one, long_one) == "word order"
+
+
+@pytest.mark.parametrize(("earlier", "new", "expected"), [
+    ("when did I fix my bike", "when did I not fix my bike", "negation"),
+    ("bike repair without tools", "bike repair with tools", "negation"),
+    ("don't oil the chain", "dont oil the chain", None),  # apostrophes do not matter
+    ("kite tail length", "kite tail length", None),
+])
+def test_negation_guard(earlier, new, expected):
+    assert negation_guard(earlier, new) == expected
+
+
+@pytest.mark.parametrize(("earlier", "new", "expected"), [
+    ("taxes for 2023", "taxes for 2024", "number"),
+    ("first kite flight", "second kite flight", "number"),
+    ("bike repair", "bike repair", None),
+])
+def test_number_guard(earlier, new, expected):
+    assert number_guard(earlier, new) == expected
