@@ -1,5 +1,11 @@
 # deja
 
+[![PyPI](https://img.shields.io/pypi/v/deja-cache)](https://pypi.org/project/deja-cache/)
+[![Python](https://img.shields.io/pypi/pyversions/deja-cache)](https://pypi.org/project/deja-cache/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Docs and guides: [dejacache.vercel.app](https://dejacache.vercel.app)**
+
 **A safe, plug-and-play cache for slow, repeated calls**: searches, LLM prompts, paid APIs.
 Add three lines; repeated questions come back in under a millisecond, and you never get a stale answer.
 
