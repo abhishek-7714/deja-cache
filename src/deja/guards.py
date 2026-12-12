@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from itertools import pairwise
 
 Guard = Callable[[str, str], "str | None"]
 
@@ -62,38 +63,23 @@ def _ordered_words(text: str) -> list[str]:
     return out
 
 
-def _in_order(a: list[str], b: list[str]) -> set[str]:
-    """Words of one longest run of shared words that appears in the same order in both."""
-    n, m = len(a), len(b)
-    best = [[0] * (m + 1) for _ in range(n + 1)]  # best[i][j]: longest run in a[i:], b[j:]
-    for i in range(n - 1, -1, -1):
-        for j in range(m - 1, -1, -1):
-            best[i][j] = (best[i + 1][j + 1] + 1 if a[i] == b[j]
-                          else max(best[i + 1][j], best[i][j + 1]))
-    kept: set[str] = set()
-    i = j = 0
-    while i < n and j < m:
-        if a[i] == b[j]:
-            kept.add(a[i])
-            i, j = i + 1, j + 1
-        elif best[i + 1][j] >= best[i][j + 1]:
-            i += 1
-        else:
-            j += 1
-    return kept
+def _is_one_block_move(a: list[str], b: list[str]) -> bool:
+    """True when ``b`` has the same distinct words as ``a`` in the same order, or is ``a`` with one
+    stretch of words cut out and put back elsewhere in the same inner order: a phrase that moved
+    ("in 2010 he moved" -> "he moved in 2010").
 
-
-def _one_block_moved(a: list[str], b: list[str]) -> bool:
-    """True when ``b`` is ``a`` with one stretch of words cut out and put back elsewhere,
-    in the same inner order: a phrase that moved ("in 2010 he moved" -> "he moved in 2010")."""
-    moved = set(a) - _in_order(a, b)
-    block_a = [w for w in a if w in moved]
-    block_b = [w for w in b if w in moved]
-    if block_a != block_b:
-        return False  # the moved words changed order among themselves: a swap
-    start_a, start_b = a.index(block_a[0]), b.index(block_b[0])
-    k = len(block_a)
-    return a[start_a:start_a + k] == block_a and b[start_b:start_b + k] == block_b
+    Linear time: write each word of ``b`` as its place in ``a``, add -1 before and len(a) after,
+    and count the steps where the next place is not this place + 1. The same order has 0 such
+    breaks, one moved stretch has exactly 3, and any other reordering has more.
+    """
+    if len(a) != len(b):
+        return False
+    place = {w: i for i, w in enumerate(a)}
+    if len(place) != len(a) or any(w not in place for w in b):
+        return False  # repeated words, or not the same words: not a reordering of ``a``
+    places = [-1, *(place[w] for w in b), len(a)]
+    breaks = sum(1 for x, y in pairwise(places) if y != x + 1)
+    return breaks <= 3
 
 
 def word_order_guard(earlier: str, new: str) -> str | None:
@@ -104,7 +90,7 @@ def word_order_guard(earlier: str, new: str) -> str | None:
     shared = set(a) & set(b)
     a = [w for w in a if w in shared]
     b = [w for w in b if w in shared]
-    if a == b or _one_block_moved(a, b):
+    if _is_one_block_move(a, b):
         return None
     return "word order"
 
