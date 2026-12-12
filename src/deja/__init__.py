@@ -9,4 +9,4 @@ __all__ = [
     "DEFAULT_GUARDS", "MISS", "Cache", "Semantic", "default_is_negative", "fingerprint",
     "negation_guard", "normalize", "number_guard", "word_order_guard",
 ]
-__version__ = "0.3.0"
+__version__ = "0.4.0"

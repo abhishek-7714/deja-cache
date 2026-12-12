@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-12)
 
 - `word_order_guard` (opt-in): refuses matches whose shared words swap places ("A beat B" vs
   "B beat A", "from X to Y" vs "from Y to X"); a phrase moved as a whole is allowed. Not in
