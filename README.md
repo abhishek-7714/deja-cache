@@ -219,11 +219,13 @@ answers were wrong:
 | **deja** | **158** | no | 0.23 ms |
 | sulci | 46 | yes | 49 ms |
 | llm-semantic-cache | 46 | yes | 91 ms |
+| GPTCache | 46 | yes | 0.83 ms |
 | semanticcache | 44 | yes | 0.13 ms |
-| GPTCache | 22 | yes | 1.02 ms |
 
-Allow 5% wrong answers and the tools end up close (43–49% of rephrasings). deja's lead is in
+Allow 5% wrong answers and the tools end up close (45–49% of rephrasings). deja's lead is in
 staying safe. Your data will differ: run shadow mode and `deja calibrate` on your own traffic.
+
+GPTCache was first listed at 22: its default 1,000-entry limit had evicted half the store. Corrected 2026-12-12 (see `benchmarks/adapters/gptcache.py`).
 
 ## Development
 

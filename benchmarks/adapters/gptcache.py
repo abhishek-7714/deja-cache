@@ -9,6 +9,7 @@ So GPTCache's own 0.9 default means cosine 0.8.
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import numpy as np
@@ -20,7 +21,8 @@ from gptcache.similarity_evaluation import SearchDistanceEvaluation
 
 NAME = "gptcache"
 VARIANTS: dict[str, dict] = {"default": {}}
-DIM = 1024
+DIM = int(os.environ.get("BENCH_DIM", "1024"))  # set by run.py from the data
+MAX_SIZE = 100_000
 
 
 def native(cosine: float) -> float:
@@ -35,7 +37,11 @@ class Adapter:
         self.cache.init(
             pre_embedding_func=get_prompt,
             embedding_func=lambda text, **_: self.vectors[text],
+            # GPTCache keeps only 1,000 entries by default and evicts the rest; no other tool here
+            # evicts, so the cap is lifted. For "sqlite,faiss" the cap is read from
+            # eviction_params only: manager_factory's own max_size argument is ignored.
             data_manager=manager_factory("sqlite,faiss", data_dir=workdir or ".",
+                                         eviction_params={"max_size": MAX_SIZE},
                                          vector_params={"dimension": DIM}),
             similarity_evaluation=SearchDistanceEvaluation(),
             config=Config(similarity_threshold=native(threshold)),
