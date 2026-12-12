@@ -173,7 +173,7 @@ raising the threshold, so it is not built in.
 while allowing one phrase moved as a whole ("in 2010 he moved to Paris" vs "he moved to Paris in
 2010"). Turn it on with `guards=[*DEFAULT_GUARDS, word_order_guard]` when who-does-what matters
 (routes, comparisons, "A vs B"). On PAWS, a public word-swap test set, it cut wrong reuses at 0.94
-from 49.6% to 16.4%; on QQP it cost almost nothing (351 -> 350 rewordings reused). On our own
+from 49.7% to 16.4%; on QQP it cost almost nothing (351 -> 350 rewordings reused). On our own
 test set it also cut wrong reuses (1.4% -> 0.4%) but gave up 23% of good reuses, because people
 often shuffle words when they re-ask. So it is not on by default. It only looks at word
 positions, so two neighbouring words that trade places with nothing else shared ("convert USD
@@ -222,22 +222,48 @@ for a single user the gain is modest.
 
 ## How it compares
 
-Same vectors and the same 1,710 replayed questions for every tool, offline (harness in
-[`benchmarks/`](benchmarks/)). Rephrasings answered from the cache while at most 2% of reused
-answers were wrong:
+Same vectors and the same questions for every tool, offline (harness in
+[`benchmarks/`](benchmarks/)). Three test sets: one private, two public.
 
-| Tool | Rephrasings reused (≤2% wrong) | Reuses "nothing found"? | Lookup p50 |
-|---|---|---|---|
-| **deja** | **158** | no | 0.23 ms |
-| sulci | 46 | yes | 49 ms |
-| llm-semantic-cache | 46 | yes | 91 ms |
-| GPTCache | 46 | yes | 0.83 ms |
-| semanticcache | 44 | yes | 0.13 ms |
+**Private set** (190 real re-asked questions, Voyage `voyage-4` vectors, 1,710 searches, most of
+them trick variants). Rephrasings answered from the cache while at most 2% of reused answers were
+wrong:
+
+| Tool | Rephrasings reused (≤2% wrong) | Reuses "nothing found"? |
+|---|---|---|
+| **deja** | **158** | no |
+| sulci | 46 | yes |
+| llm-semantic-cache | 46 | yes |
+| GPTCache | 46 | yes |
+| semanticcache | 44 | yes |
 
 Allow 5% wrong answers and the tools end up close (45–49% of rephrasings). deja's lead is in
-staying safe. Your data will differ: run shadow mode and `deja calibrate` on your own traffic.
+staying safe. GPTCache was first listed at 22: its default 1,000-entry limit had evicted half the
+store. Corrected 2026-12-12 (see `benchmarks/adapters/gptcache.py`).
 
-GPTCache was first listed at 22: its default 1,000-entry limit had evicted half the store. Corrected 2026-12-12 (see `benchmarks/adapters/gptcache.py`).
+**Public sets** (`bge-small-en-v1.5` vectors, 7 tools; anyone can rerun them, see
+[`benchmarks/public/`](benchmarks/public/)):
+
+- **QQP** (1,000 same-meaning and 1,000 different Quora question pairs): **no lead for deja.** No
+  tool stayed under 2% wrong. At ≤5%: GPTCache, RedisVL, sulci and llm-semantic-cache reused 123,
+  deja 121, semanticcache's guard 54, vCache 10. QQP's look-alike questions rarely differ by a
+  "not" or a number, so deja's guards have little to catch.
+- **PAWS** (700 + 700 pairs where the trick pair has the same words in another order): every tool
+  that only compares vectors, deja included, was wrong about half the time. Only semanticcache's
+  strict guard was safe (80 reused, 0% wrong). deja with `word_order_guard` reused 545 at 16.4%
+  wrong (0.94).
+
+**Speed** (PAWS, 1,400 saved questions, each tool run alone, cutoff 0.94):
+
+| Tool | Lookup p50 / p95 | Save p50 | Server? |
+|---|---|---|---|
+| semanticcache | 0.08–0.10 / 0.11–0.33 ms | 0.08 ms | no |
+| **deja** | **0.12 / 0.16 ms** | **0.06 ms** | no |
+| RedisVL | 0.47 / 0.86 ms | 0.37 ms | Redis |
+| GPTCache | 0.71 / 1.02 ms | 0.39 ms | no |
+| sulci, llm-semantic-cache | 50–130 ms | | no |
+
+Your data will differ: run shadow mode and `deja calibrate` on your own traffic.
 
 ## Development
 
