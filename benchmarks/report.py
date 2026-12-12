@@ -13,8 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-TRAPS = ("negation", "entity", "number", "topic", "scope")
-SAME_TOTAL, TRAP_EACH = 570, 190
+ALL_TRAPS = ("negation", "entity", "number", "topic", "scope", "different")
 
 
 def load_runs(folder: Path) -> list[dict]:
@@ -38,16 +37,17 @@ def pct(x: float) -> str:
     return f"{100 * x:.1f}%"
 
 
-def sweep_table(rows: list[dict]) -> list[str]:
-    head = ["thr (cos)", "native", "same reused/570", "same wrong",
-            *[f"{t} r/w" for t in TRAPS], "traps r/w (of 950)", "all reused", "all wrong", "error",
+def sweep_table(rows: list[dict], same_total: int, traps: list[str], trap_total: int) -> list[str]:
+    head = ["thr (cos)", "native", f"same reused/{same_total}", "same wrong",
+            *[f"{t} r/w" for t in traps], f"traps r/w (of {trap_total})", "all reused",
+            "all wrong", "error",
             "'nothing found' served"]
     out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in sorted(rows, key=lambda r: r["threshold"]):
         k = r["kinds"]
         cells = [f"{r['threshold']:.2f}", f"{r['native']:.4g}", str(r["same_reused"]),
                  str(r["same_wrong"]),
-                 *[f"{k[t]['reused']}/{k[t]['wrong']}" for t in TRAPS],
+                 *[f"{k[t]['reused']}/{k[t]['wrong']}" for t in traps],
                  f"{r['trap_reused']}/{r['trap_wrong']}", str(r["reused"]), str(r["wrong"]),
                  pct(r["error_rate"]),
                  f"{r['nothing_found_served']} ({r['nothing_found_wrong']} wrong)"]
@@ -69,12 +69,18 @@ def main(argv: list[str] | None = None) -> int:
     for r in runs:
         groups.setdefault(label(r), []).append(r)
 
+    kinds = runs[0]["kinds"]  # every run replays the same items
+    same_total = kinds["same"]["n"]
+    traps = [t for t in ALL_TRAPS if kinds.get(t, {}).get("n")]
+    trap_total = sum(kinds[t]["n"] for t in traps)
     md = ["# Semantic cache benchmark", "",
-          f"{SAME_TOTAL} rephrasings, {TRAP_EACH} trick questions per trap type (950 total), "
+          f"{same_total} rephrasings and {trap_total} trick questions ("
+          + ", ".join(f"{t} {kinds[t]['n']}" for t in traps) + "), "
           "replayed in live order; error = contradicted / reused over every served hit.", ""]
 
     md += ["## Matched-error comparison (best rephrasing reuse at a given error cap)", "",
-           "| tool | cap | threshold (cos) | rephrasings reused /570 | all reused | error |",
+           f"| tool | cap | threshold (cos) | rephrasings reused /{same_total} "
+           "| all reused | error |",
            "|---|---|---|---|---|---|"]
     headline = {}
     for name, rows in groups.items():
@@ -85,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
                 "reused": m["reused"], "error_rate": m["error_rate"]}
             md.append(f"| {name} | <= {cap:.0%} | " + (
                 "none in sweep | 0 | 0 | -" if m is None else
-                f"{m['threshold']:.2f} | {m['same_reused']} ({pct(m['same_reused'] / SAME_TOTAL)})"
+                f"{m['threshold']:.2f} | {m['same_reused']} ({pct(m['same_reused'] / same_total)})"
                 f" | {m['reused']} | {pct(m['error_rate'])}") + " |")
     md.append("")
 
@@ -106,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     md.append("")
 
     for name, rows in groups.items():
-        md += [f"## Sweep: {name}", "", *sweep_table(rows), ""]
+        md += [f"## Sweep: {name}", "", *sweep_table(rows, same_total, traps, trap_total), ""]
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "results.json").write_text(json.dumps(

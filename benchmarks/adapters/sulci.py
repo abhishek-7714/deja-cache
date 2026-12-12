@@ -17,7 +17,7 @@ from sulci import Cache
 
 NAME = "sulci"
 VARIANTS: dict[str, dict] = {"default": {}}
-DIM = 1024
+DIM = int(os.environ.get("BENCH_DIM", "1024"))  # set by run.py from the data
 
 
 class DictEmbedder:

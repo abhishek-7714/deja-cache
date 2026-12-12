@@ -1,0 +1,14 @@
+# Python 3.12. Needs Redis Stack on localhost: docker run -d -p 127.0.0.1:6399:6379 redis/redis-stack-server
+annotated-types==0.8.0
+jsonpath-ng==1.17.0
+ml-dtypes==0.7.0
+numpy==2.5.5
+pydantic==2.14.4
+pydantic-core==2.50.5
+python-ulid==4.2.0
+pyyaml==6.0.4
+redis==8.2.0
+redisvl==0.34.0
+tenacity==9.2.1
+typing-extensions==4.16.0
+typing-inspection==0.4.5

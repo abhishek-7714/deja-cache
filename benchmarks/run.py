@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import socket
 import statistics
 import sys
@@ -28,7 +29,8 @@ from typing import Any
 import numpy as np
 
 COSINE_SWEEP = (0.86, 0.88, 0.90, 0.92, 0.94, 0.96, 0.98)
-TRAPS = ("negation", "entity", "number", "topic", "scope")
+# "different": a labelled non-duplicate from a public pair dataset (QQP, PAWS), no trap type.
+TRAPS = ("negation", "entity", "number", "topic", "scope", "different")
 KINDS = ("base", "same", *TRAPS)
 
 
@@ -83,15 +85,18 @@ def percentile(values: list[float], q: float) -> float:
     return ordered[min(len(ordered) - 1, max(0, round(q / 100 * len(ordered)) - 1))]
 
 
-def replay(cache: Any, items: list[Item]) -> dict[str, Any]:
-    """Run the protocol against ``cache`` (lookup/insert interface) and return aggregate numbers."""
+def replay(cache: Any, items: list[Item], needs_fresh: bool = False) -> dict[str, Any]:
+    """Run the protocol against ``cache`` (lookup/insert interface) and return aggregate numbers.
+    ``needs_fresh``: the tool calls the backend itself on some lookups (vCache explores), so it is
+    handed the fresh value that call would return; serving it is a miss, not a hit."""
     stats = {k: {"n": 0, "reused": 0, "wrong": 0} for k in KINDS}
     lookup_ms: list[float] = []
     insert_ms: list[float] = []
     nothing_served = nothing_wrong = 0
     for it in items:
         t0 = time.perf_counter()
-        served = cache.lookup(it.query, it.vector)
+        served = (cache.lookup(it.query, it.vector, it.fresh) if needs_fresh
+                  else cache.lookup(it.query, it.vector))
         lookup_ms.append((time.perf_counter() - t0) * 1000)
         s = stats[it.kind]
         s["n"] += 1
@@ -127,20 +132,39 @@ def replay(cache: Any, items: list[Item]) -> dict[str, Any]:
     }
 
 
-def block_network() -> None:
-    """Make any attempt to open a network connection fail loudly (the run must be offline)."""
-    def refuse(*_a: Any, **_k: Any) -> Any:
-        raise RuntimeError("network access is disabled in this benchmark")
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
-    socket.socket.connect = refuse  # type: ignore[method-assign]
-    socket.socket.connect_ex = refuse  # type: ignore[method-assign]
-    socket.getaddrinfo = refuse  # type: ignore[assignment]
+
+def block_network() -> None:
+    """Make any attempt to reach another machine fail loudly (the run must be offline).
+    Loopback stays open, for tools that need a local server (RedisVL -> Redis on localhost)."""
+    connect, connect_ex, getaddrinfo = (socket.socket.connect, socket.socket.connect_ex,
+                                        socket.getaddrinfo)
+
+    def local(address: Any) -> bool:
+        return isinstance(address, str) or (isinstance(address, tuple) and address[0] in LOOPBACK)
+
+    def guard(real: Any) -> Any:
+        def call(self: Any, address: Any) -> Any:
+            if not local(address):
+                raise RuntimeError(f"network access is disabled in this benchmark: {address}")
+            return real(self, address)
+        return call
+
+    def resolve(host: Any, *a: Any, **k: Any) -> Any:
+        if host not in LOOPBACK:
+            raise RuntimeError(f"network access is disabled in this benchmark: {host}")
+        return getaddrinfo(host, *a, **k)
+
+    socket.socket.connect = guard(connect)  # type: ignore[method-assign]
+    socket.socket.connect_ex = guard(connect_ex)  # type: ignore[method-assign]
+    socket.getaddrinfo = resolve  # type: ignore[assignment]
 
 
 def self_test(adapter: Any, options: dict) -> list[str]:
     """Two-vector check that the cosine -> native threshold conversion is right: a pair with
     cosine 0.93 must hit at 0.92 and miss at 0.94.  Returns a list of problems (empty = ok)."""
-    a = np.zeros(1024, dtype=np.float32)
+    a = np.zeros(int(os.environ.get("BENCH_DIM", "1024")), dtype=np.float32)
     b = a.copy()
     a[0] = 1.0
     b[0], b[1] = 0.93, float(np.sqrt(1 - 0.93**2))
@@ -167,6 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--self-test-only", action="store_true")
     args = p.parse_args(argv)
 
+    items = [] if args.self_test_only else load_items(args.variants, args.results)
+    if items:  # adapters size their indexes from this (e.g. 384 for bge-small, 1024 for voyage-4)
+        os.environ["BENCH_DIM"] = str(len(items[0].vector))
     block_network()
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     adapter = importlib.import_module(f"adapters.{args.tool}")
@@ -179,14 +206,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test_only:
         return 0
 
-    items = load_items(args.variants, args.results)
     print(f"{len(items)} items ({sum(i.kind == 'base' for i in items)} base)", flush=True)
     runs = []
     for name, options in adapter.VARIANTS.items():
         for thr in sweep:
             with tempfile.TemporaryDirectory() as tmp:
                 cache = adapter.make(thr, workdir=tmp, **options)
-                res = replay(cache, items)
+                res = replay(cache, items, getattr(adapter, "NEEDS_FRESH", False))
                 getattr(cache, "close", lambda: None)()
             res.update(tool=args.tool, variant=name, threshold=thr,
                        native=getattr(adapter, "native", lambda t: t)(thr))

@@ -4,6 +4,7 @@ Threshold = cosine similarity on unit vectors.  No guards of its own."""
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import numpy as np
@@ -11,7 +12,7 @@ from semantic_cache import Cache, Scope
 
 NAME = "llm_semantic_cache"
 VARIANTS: dict[str, dict] = {"default": {}}
-DIM = 1024
+DIM = int(os.environ.get("BENCH_DIM", "1024"))  # set by run.py from the data
 
 
 class Adapter:
