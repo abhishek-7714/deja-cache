@@ -12,10 +12,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run import in_fresh_top3
 
-from deja import MISS, Cache, Semantic
+from deja import DEFAULT_GUARDS, MISS, Cache, Semantic, word_order_guard
 
 NAME = "deja"
-VARIANTS: dict[str, dict] = {"default-guards": {}, "no-guards": {"guards": []}}
+VARIANTS: dict[str, dict] = {
+    "default-guards": {},
+    "order-guard": {"guards": [*DEFAULT_GUARDS, word_order_guard]},
+    "no-guards": {"guards": []},
+}
 
 
 class Adapter:

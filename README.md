@@ -168,6 +168,15 @@ We tested a "names" guard too (refuse when an uncommon word changes). With a str
 model it cost ~45 good reuses per mistake prevented, and with a weak one it never beat simply
 raising the threshold, so it is not built in.
 
+**Word order (opt-in).** `word_order_guard` refuses matches whose shared words swap places
+("did Alice beat Bob" vs "did Bob beat Alice", "from Delhi to Pune" vs "from Pune to Delhi"),
+while allowing one phrase moved as a whole ("in 2010 he moved to Paris" vs "he moved to Paris in
+2010"). Turn it on with `guards=[*DEFAULT_GUARDS, word_order_guard]` when who-does-what matters
+(routes, comparisons, "A vs B"). On PAWS, a public word-swap test set, it cut wrong reuses at 0.94
+from 49.6% to 16.4%; on QQP it cost almost nothing (351 -> 350 rewordings reused). On our own
+test set it also cut wrong reuses (1.4% -> 0.4%) but gave up 23% of good reuses, because people
+often shuffle words when they re-ask. So it is not on by default.
+
 ## Rewording after asking (v0.3, opt-in)
 
 People ask the same thing in many ways. With `reword=`, each time a **new** answer is saved deja

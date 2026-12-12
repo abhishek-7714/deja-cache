@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `word_order_guard` (opt-in): refuses matches whose shared words swap places ("A beat B" vs
+  "B beat A", "from X to Y" vs "from Y to X"); a phrase moved as a whole is allowed. Not in
+  `DEFAULT_GUARDS`: add it with `guards=[*DEFAULT_GUARDS, word_order_guard]`.
+
 ## 0.3.0
 
 - `Semantic(reword=..., embed=...)`: after a new answer is saved, deja stores guard-checked
