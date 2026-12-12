@@ -24,6 +24,10 @@ NUMBER_WORDS = frozenset({
     "first", "second", "third", "half", "double", "triple", "single",
 })
 _WORD = re.compile(r"[^\W_]+")
+# A whole number as written: "-5", "1.2", "1,000". A minus counts only when it starts the
+# number, so the dash in "2023-2024" or "covid-19" is not a sign. Digits glued to letters
+# ("mp3", "2nd") are not numbers here, as before.
+_NUMBER = re.compile(r"(?<![\w.,])-?\d+(?:[.,]\d+)*(?!\w)")
 
 
 def _tokens(text: str) -> list[str]:
@@ -36,8 +40,10 @@ def words(text: str) -> set[str]:
     return set(_tokens(text))
 
 
-def _numbers(w: set[str]) -> set[str]:
-    return {x for x in w if x.isdigit() or x in NUMBER_WORDS}
+def _numbers(text: str) -> set[str]:
+    """Complete numbers (sign and decimals kept) and number words of ``text``."""
+    digits = set(_NUMBER.findall(text.replace("\u2212", "-")))  # unicode minus sign
+    return digits | (words(text) & NUMBER_WORDS)
 
 
 # Filler words dropped before comparing word order. Role words ("from", "to", "than", "by")
@@ -111,7 +117,7 @@ def negation_guard(earlier: str, new: str) -> str | None:
 
 def number_guard(earlier: str, new: str) -> str | None:
     """Refuse when the numbers differ ("2023" vs "2024", "first" vs "second")."""
-    return None if _numbers(words(earlier)) == _numbers(words(new)) else "number"
+    return None if _numbers(earlier) == _numbers(new) else "number"
 
 
 DEFAULT_GUARDS: tuple[Guard, ...] = (negation_guard, number_guard)

@@ -108,9 +108,14 @@ class Cache:
 
         Cached embeddings survive. Returns the new generation number.
         """
-        new = self.generation + 1
-        self.store.set_meta("generation", str(new))
-        with self.store.tx() as db:  # old-generation results can never match again: free space
+        # One write transaction: two workers never get the same number, and no result saved
+        # under the new generation can be removed by this cleanup.
+        with self.store.tx() as db:
+            row = db.execute("SELECT value FROM meta WHERE name = 'generation'").fetchone()
+            new = int(row[0] if row else 0) + 1
+            db.execute("INSERT INTO meta(name, value) VALUES('generation', ?) "
+                       "ON CONFLICT(name) DO UPDATE SET value = excluded.value", (str(new),))
+            # old-generation results can never match again: free space
             db.execute("DELETE FROM entries WHERE kind = 'result'")
         self._forget_indexes()
         self._emit("bump", generation=new)
@@ -188,7 +193,8 @@ class Cache:
                                          "value": value})
             self._emit("shadow", query=text, neighbour=neighbour, sim=sim, guard=guard)
             return MISS
-        if sim < (sem.threshold or 1.0) or guard:
+        threshold = 1.0 if sem.threshold is None else sem.threshold
+        if not sim >= threshold or guard:  # written so a NaN similarity is a miss too
             self.store.add("misses:semantic", 1)
             self._emit("miss", kind="semantic", query=text, sim=sim, guard=guard)
             return MISS
@@ -196,7 +202,8 @@ class Cache:
         with self.store.tx() as db:
             db.execute("UPDATE entries SET last_used = ?, hits = hits + 1 WHERE key = ?",
                        (now, key))
-        self._set("result", text, None, extra, cost, self.ttl, False, origin=key)
+        if self._key("result", text, extra) != key:  # a pointer to itself would lose the answer
+            self._set("result", text, None, extra, cost, self.ttl, False, origin=key)
         if sem.audit_rate and random.random() < sem.audit_rate:
             self._remember(scope, text, {"sim": sim, "guard": guard, "neighbour": neighbour,
                                          "value": value, "kind": "audit"})
@@ -246,14 +253,20 @@ class Cache:
         """Decorator: cache ``fn(query, *args, **kwargs)``.
 
         The first argument is the query text; other arguments become part of the key, or pass
-        ``key=lambda *a, **kw: ...`` to choose what does. The wrapper gains ``.fresh(...)``,
-        which always recomputes (and refreshes the cache).
+        ``key=lambda *a, **kw: ...`` to choose what does. The function's module and name are
+        always part of the key, so two memoized functions never share answers. The wrapper gains
+        ``.fresh(...)``, which always recomputes (and refreshes the cache).
         """
         def wrap(f: F) -> F:
+            name = (f"{getattr(f, '__module__', None)}."
+                    f"{getattr(f, '__qualname__', type(f).__qualname__)}")
+
             def extra_for(args: tuple, kwargs: dict) -> Any:
                 if key is not None:
-                    return key(*args, **kwargs)
-                return [list(args[1:]), kwargs] if (args[1:] or kwargs) else None
+                    extra = key(*args, **kwargs)
+                else:
+                    extra = [list(args[1:]), kwargs] if (args[1:] or kwargs) else None
+                return {"fn": name, "x": extra}
 
             def compute(args: tuple, kwargs: dict, extra: Any) -> Any:
                 started = time.perf_counter()
@@ -343,10 +356,12 @@ class Cache:
         }
 
     def close(self) -> None:
-        self.wait()
-        if self._pool is not None:
-            self._pool.shutdown(wait=True)
-        self.store.close()
+        try:
+            self.wait()
+        finally:  # a failed background job must not leave the file open
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+            self.store.close()
 
     def __enter__(self) -> Cache:
         return self
@@ -360,9 +375,13 @@ class Cache:
         rows = self.store.query("SELECT value, expires, cost_ms, origin FROM entries WHERE key = ?",
                                 (key,))
         if rows and rows[0][3]:  # a borrowed wording: the answer lives in the original entry
-            original = self._live_row(rows[0][3], now)
-            rows = [(original[0], rows[0][1], rows[0][2], None)] if original else [
-                (None, now, None, None)]  # original gone: treat as expired
+            sem = self._semantic_active()
+            if sem is None or sem.mode != "on":
+                rows = []  # served only while meaning reuse is on; kept for shadow comparisons
+            elif original := self._live_row(rows[0][3], now):
+                rows = [(original[0], rows[0][1], rows[0][2], None)]
+            else:
+                rows = [(None, now, None, None)]  # original gone: treat as expired
         if not rows or (rows[0][1] is not None and rows[0][1] <= now):
             if rows:  # expired
                 with self.store.tx() as db:
@@ -382,33 +401,54 @@ class Cache:
 
     def _set(self, kind: str, text: str, value: Any, extra: Any, cost_ms: float | None,
              ttl: float | None, negative: bool, vector: bytes | None = None,
-             scope: str | None = None, origin: str | None = None) -> None:
+             scope: str | None = None, origin: str | None = None,
+             keep_existing: bool = False) -> bool:
+        """Write one entry. With ``keep_existing``, an entry already under that key is left
+        alone (checked and written in one transaction); returns False when nothing was written."""
         try:
             blob = json.dumps(value, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise TypeError(f"deja stores JSON only; this value cannot be stored: {exc}") \
                 from exc
         now, key = self.clock(), self._key(kind, text, extra)
+        on_conflict = "NOTHING" if keep_existing else (
+            "UPDATE SET"
+            " value=excluded.value, negative=excluded.negative, cost_ms=excluded.cost_ms,"
+            " created=excluded.created, last_used=excluded.last_used, expires=excluded.expires,"
+            " vector=excluded.vector, scope=excluded.scope, origin=excluded.origin")
         with self.store.tx() as db:
-            db.execute(
+            if vector is not None and scope is not None:  # refuse before anything is saved
+                other = db.execute("SELECT length(vector) FROM entries WHERE scope = ? AND "
+                                   "vector IS NOT NULL AND key != ? LIMIT 1",
+                                   (scope, key)).fetchone()
+                if other and other[0] != len(vector):
+                    raise ValueError(f"vector has {len(vector) // 4} numbers; this cache's "
+                                     f"vectors for the same model have {other[0] // 4}")
+            old = db.execute("SELECT scope FROM entries WHERE key = ? AND vector IS NOT NULL",
+                             (key,)).fetchone()
+            written = db.execute(
                 "INSERT INTO entries(key, kind, query, value, negative, cost_ms, created,"
                 " last_used, expires, vector, scope, origin) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(key) DO UPDATE SET"
-                " value=excluded.value, negative=excluded.negative, cost_ms=excluded.cost_ms,"
-                " created=excluded.created, last_used=excluded.last_used, expires=excluded.expires,"
-                " vector=excluded.vector, scope=excluded.scope, origin=excluded.origin",
+                f" ON CONFLICT(key) DO {on_conflict}",
                 (key, kind, text, blob, int(negative), cost_ms, now, now,
-                 None if ttl is None else now + ttl, vector, scope, origin))
+                 None if ttl is None else now + ttl, vector, scope, origin)).rowcount
+            if not written:
+                return False
             over = db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] - self.max_entries
             if over > 0:  # evicted vectors go with their rows; lookups re-check rows by key
                 db.execute("DELETE FROM entries WHERE key IN (SELECT key FROM entries "
                            "ORDER BY last_used LIMIT ?)", (over,))
-        if vector is not None and scope is not None:
-            with self._lock:
-                index = self._indexes.get(scope)
-                if index is not None:
+        with self._lock:
+            if old is not None:  # the replaced vector may sit in a loaded index: reload it
+                self._indexes.pop(old[0], None)
+            if vector is not None and scope is not None and scope in self._indexes:
+                index = self._indexes[scope]
+                if index.dim in (0, len(vector) // 4):
                     index.add(key, text, vector)
+                else:  # its rows have all gone since loading: reload from the file
+                    del self._indexes[scope]
         self._emit("store", kind=kind, query=text, negative=negative)
+        return True
 
     def _semantic_active(self) -> Semantic | None:
         sem = self.semantic
@@ -426,12 +466,13 @@ class Cache:
             self._pending.clear()
 
     def _live_row(self, key: str, now: float) -> tuple | None:
-        """(value, cost_ms, expires, key) of a live entry; a pointer is followed to its
-        original, whose key is returned."""
+        """(value, cost_ms, expires, key) of a live entry that may be reused by meaning; a
+        pointer is followed to its original, whose key is returned. "Nothing found" never is."""
         for _hop in range(2):
             rows = self.store.query(
-                "SELECT value, cost_ms, expires, origin FROM entries WHERE key = ?", (key,))
-            if not rows or (rows[0][2] is not None and rows[0][2] <= now):
+                "SELECT value, cost_ms, expires, origin, negative FROM entries WHERE key = ?",
+                (key,))
+            if not rows or (rows[0][2] is not None and rows[0][2] <= now) or rows[0][4]:
                 return None
             if not rows[0][3]:
                 return (*rows[0][:3], key)
@@ -454,8 +495,7 @@ class Cache:
         try:
             raw = list(sem.reword(query))
         except Exception as exc:
-            self.store.add("errors:reword", 1)
-            self._emit("reword_error", query=text, error=f"{type(exc).__name__}: {exc}")
+            self._reword_failed(text, exc)
             return
         keep: list[str] = []
         for wording in raw:
@@ -467,7 +507,7 @@ class Cache:
                 continue
             if self.store.query("SELECT 1 FROM entries WHERE key = ?",
                                 (self._key("result", w, extra),)):
-                continue  # never overwrite an answer of its own
+                continue  # has an answer of its own (checked again when saving)
             keep.append(w)
         keep = keep[:sem.max_rewordings]
         if not keep:
@@ -477,17 +517,28 @@ class Cache:
             vectors = list(sem.embed(keep))
             if len(vectors) != len(keep):
                 raise ValueError(f"embed returned {len(vectors)} vectors for {len(keep)} texts")
+            blobs = [pack(vector) for vector in vectors]
         except Exception as exc:
-            self.store.add("errors:reword", 1)
-            self._emit("reword_error", query=text, error=f"{type(exc).__name__}: {exc}")
+            self._reword_failed(text, exc)
             return
         if self._live_row(origin, self.clock()) is None:
             return  # the answer went away meanwhile
-        for w, vector in zip(keep, vectors, strict=True):
-            self._set("result", w, None, extra, cost_ms, self.ttl, False, pack(vector), scope,
-                      origin=origin)
-        self.store.add("rewordings:kept", len(keep))
-        self._emit("reworded", query=text, kept=keep)
+        kept: list[str] = []
+        try:
+            for w, blob in zip(keep, blobs, strict=True):
+                # never overwrite an answer saved for this wording during the embedding call
+                if self._set("result", w, None, extra, cost_ms, self.ttl, False, blob, scope,
+                             origin=origin, keep_existing=True):
+                    kept.append(w)
+        except Exception as exc:
+            self._reword_failed(text, exc)
+        if kept:
+            self.store.add("rewordings:kept", len(kept))
+            self._emit("reworded", query=text, kept=kept)
+
+    def _reword_failed(self, text: str, exc: Exception) -> None:
+        self.store.add("errors:reword", 1)
+        self._emit("reword_error", query=text, error=f"{type(exc).__name__}: {exc}")
 
     def _nearest(self, scope: str, blob: bytes) -> tuple | None:
         """(key, cached question, similarity, value, cost_ms) of the closest live entry."""
@@ -498,10 +549,15 @@ class Cache:
                     self._indexes.clear()
                     self._seen_version = seen
                 index = self._indexes.get(scope)
-                if index is None:
+                if index is None:  # live rows only, so a dead one cannot hide a valid match
+                    now = self.clock()
                     rows = self.store.query(
-                        "SELECT key, query, vector FROM entries WHERE scope = ? AND "
-                        "vector IS NOT NULL AND kind = 'result'", (scope,))
+                        "SELECT e.key, e.query, e.vector FROM entries e"
+                        " LEFT JOIN entries o ON o.key = e.origin"
+                        " WHERE e.scope = ? AND e.vector IS NOT NULL AND e.kind = 'result'"
+                        " AND (e.expires IS NULL OR e.expires > ?)"
+                        " AND (e.origin IS NULL OR (o.negative = 0"
+                        " AND (o.expires IS NULL OR o.expires > ?)))", (scope, now, now))
                     index = self._indexes[scope] = VectorIndex(rows)
                 found = index.nearest(blob)
             if found is None:

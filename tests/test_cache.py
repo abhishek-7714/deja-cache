@@ -110,6 +110,29 @@ def test_bump_invalidates_results_but_keeps_embeddings(cache):
     assert calls == [["kite"]]  # embedding still cached
 
 
+def test_concurrent_bumps_never_lose_a_generation(tmp_path):
+    path = str(tmp_path / "bump.db")
+    Cache(path).close()  # create the file once, before the threads race
+    seen, errors = [], []
+
+    def work():
+        c = Cache(path)  # one connection per worker, like separate processes
+        try:
+            for _ in range(25):
+                seen.append(c.bump())
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            c.close()
+
+    ts = [threading.Thread(target=work) for _ in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errors
+    assert sorted(seen) == list(range(1, 101))  # every bump got its own number
+    assert Cache(path).generation == 100
+
+
 # ---- memoize ------------------------------------------------------------------------------
 def test_memoize_calls_function_once_per_query(cache):
     calls = []
@@ -136,6 +159,25 @@ def test_memoize_custom_key_and_validation(cache):
     assert search("q", session=object()) == search("q", session=object())
     with pytest.raises(TypeError, match="query text"):
         search(42)
+
+
+def test_memoized_functions_never_share_answers(cache):
+    calls = []
+
+    @cache.memoize
+    def search(q):
+        calls.append("search")
+        return ["kite-doc"]
+
+    @cache.memoize
+    def summarize(q):
+        calls.append("summarize")
+        return "kites need tails"
+
+    assert search("best kite tail") == ["kite-doc"]
+    assert summarize("best kite tail") == "kites need tails"  # not search's answer
+    assert search("best kite tail") == ["kite-doc"] and summarize("best kite tail")
+    assert calls == ["search", "summarize"]
 
 
 def test_records_time_saved(cache):

@@ -96,7 +96,12 @@ class Semantic:
 # ---- vectors ---------------------------------------------------------------------------------
 def pack(vector: Sequence[float]) -> bytes:
     """Unit-length float32 bytes: cosine similarity becomes a plain dot product."""
-    norm = math.sqrt(math.fsum(x * x for x in vector))
+    vector = [float(x) for x in vector]
+    if not all(map(math.isfinite, vector)):  # NaN would slip past every threshold check
+        raise ValueError("vector numbers must be finite (no NaN or infinity)")
+    norm = math.hypot(*vector)  # no overflow or underflow on very large or small numbers
+    if not math.isfinite(norm):
+        raise ValueError("vector length must be finite")
     if not norm:
         raise ValueError("cannot store an all-zero vector")
     return array("f", (x / norm for x in vector)).tobytes()

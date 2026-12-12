@@ -1,5 +1,8 @@
 """Rewording after asking: extra wordings stored as findable pointers. Synthetic data only."""
 
+import sqlite3
+import time
+
 import pytest
 
 from deja import MISS, Cache, Semantic
@@ -101,6 +104,82 @@ def test_shadow_mode_rewords_but_never_changes_answers():
     c.wait()
     log = c.shadow_log()
     assert log[-1]["sim"] == pytest.approx(1.0) and log[-1]["same"]
+
+
+def test_shadow_mode_rewordings_are_not_served_by_exact_lookup(tmp_path):
+    path = str(tmp_path / "c.db")
+    c = Cache(path, semantic=Semantic(mode="shadow", model="toy", reword=lambda q: [
+        "when was my bike repaired"], embed=embed))
+    c.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    c.wait()
+    assert c.get("when was my bike repaired") is MISS  # run the fresh call instead
+    # ...yet still found by meaning, so shadow mode can compare
+    assert c.get_similar("when was my bike repaired", VEC["when was my bike repaired"]) is MISS
+    c.set("when was my bike repaired", ["doc-bike"], vector=VEC["when was my bike repaired"])
+    assert c.shadow_log()[-1]["neighbour"] == "when was my bike repaired"
+    c.close()
+
+
+def test_borrowed_wordings_wait_while_meaning_reuse_is_off(tmp_path):
+    path = str(tmp_path / "c.db")
+    c = make(lambda q: ["when was my bike repaired"])
+    c = Cache(path, semantic=c.semantic)
+    c.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    c.wait()
+    c.close()
+    assert Cache(path).get("when was my bike repaired") is MISS  # reopened without meaning
+    off = Semantic(mode="off", model="toy")
+    assert Cache(path, semantic=off).get("when was my bike repaired") is MISS
+    on = make(None).semantic
+    assert Cache(path, semantic=on).get("when was my bike repaired") == ["doc-bike"]  # kept
+
+
+def test_rewording_never_replaces_a_fresh_answer_saved_meanwhile():
+    c = None
+
+    def slow_embed(texts):  # another request saves a fresh answer during the embedding call
+        c.set("when was my bike repaired", ["doc-fresh"])
+        return embed(texts)
+
+    c = Cache(":memory:", semantic=Semantic(mode="on", model="toy", threshold=0.95,
+                                            reword=lambda q: ["when was my bike repaired"],
+                                            embed=slow_embed))
+    c.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    c.wait()
+    assert c.get("when was my bike repaired") == ["doc-fresh"]
+    assert c.stats()["rewordings_kept"] == 0
+
+
+def test_bad_rewording_vectors_are_counted_as_errors():
+    c = Cache(":memory:", semantic=Semantic(mode="on", model="toy", threshold=0.95,
+                                            reword=lambda q: ["when was my bike repaired"],
+                                            embed=lambda texts: [[0.0, 0.0, 0.0]] * len(texts)))
+    c.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    c.wait()
+    assert c.stats()["reword_errors"] == 1 and c.stats()["rewordings_kept"] == 0
+    c2 = Cache(":memory:", semantic=Semantic(mode="on", model="toy", threshold=0.95,
+                                             reword=lambda q: ["when was my bike repaired"],
+                                             embed=lambda texts: [[1.0, 0.0]] * len(texts)))
+    c2.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    c2.wait()  # wrong-sized vector: refused, counted, never raised
+    assert c2.stats()["reword_errors"] == 1
+    c.close()
+    c2.close()
+
+
+def test_close_still_closes_the_store_when_a_job_failed():
+    c = make(lambda q: ["when was my bike repaired"])
+
+    def broken(*args):
+        time.sleep(0.2)  # still running when close() starts waiting
+        raise RuntimeError("bug in a background job")
+
+    c._reword = broken
+    c.set("when did I fix my bike", ["doc-bike"], vector=VEC["when did i fix my bike"])
+    with pytest.raises(RuntimeError, match="background job"):
+        c.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        c.store.query("SELECT 1")
 
 
 def test_claude_reworder_with_a_fake_client():

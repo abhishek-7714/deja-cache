@@ -6,7 +6,7 @@ import pytest
 
 import deja.semantic as sem_mod
 from deja import MISS, Cache, Semantic
-from deja.semantic import VectorIndex, calibrate, pack, wilson_upper
+from deja.semantic import VectorIndex, calibrate, pack, unpack, wilson_upper
 
 BIKE = [1.0, 0.0, 0.0]
 BIKE_REWORDED = [0.99, 0.10, 0.0]  # cosine ~0.995
@@ -167,6 +167,93 @@ def test_dimension_mismatch_is_an_error():
         c.get_similar("bike", [1.0, 0.0])
 
 
+def test_wrong_sized_vector_is_refused_before_it_is_saved():
+    c = cache()
+    c.set("bike", ["doc"], vector=BIKE)
+    with pytest.raises(ValueError, match="numbers"):  # index not loaded yet
+        c.set("cake", ["doc-cake"], vector=[1.0, 0.0])
+    assert c.get("cake") is MISS  # nothing was saved
+    assert c.get_similar("my bike", BIKE) == ["doc"]  # later lookups still work
+    with pytest.raises(ValueError, match="numbers"):  # index loaded now
+        c.set("kite", ["doc-kite"], vector=[1.0, 0.0])
+    assert c.get("kite") is MISS
+    assert c.stats()["vectors"] == 1
+    c.set("bike", ["doc-2d"], vector=[1.0, 0.0])  # the only vector may change size
+    assert c.get_similar("bike!", [1.0, 0.0]) == ["doc-2d"]
+
+
+@pytest.mark.parametrize("bad", [[float("nan"), 1.0, 0.0], [float("inf"), 0.0, 0.0],
+                                 [float("-inf"), 1.0, 0.0]])
+def test_non_finite_vectors_are_refused(bad):
+    with pytest.raises(ValueError, match="finite"):
+        pack(bad)
+    c = cache()
+    with pytest.raises(ValueError, match="finite"):
+        c.set("bike", ["doc"], vector=bad)
+    assert c.get("bike") is MISS
+    c.set("bike", ["doc"], vector=BIKE)
+    with pytest.raises(ValueError, match="finite"):
+        c.get_similar("my bike", bad)
+
+
+def test_huge_and_tiny_finite_vectors_still_work():
+    assert unpack(pack([1e200, 0.0])).tolist() == [1.0, 0.0]
+    assert unpack(pack([1e-200, 0.0])).tolist() == [1.0, 0.0]
+
+
+def test_nan_similarity_never_passes_the_threshold(monkeypatch):
+    c = cache()
+    c.set("bike", ["doc"], vector=BIKE)
+    monkeypatch.setattr(VectorIndex, "nearest", lambda self, blob: (0, float("nan")))
+    assert c.get_similar("my bike", BIKE_REWORDED) is MISS
+
+
+def test_zero_threshold_is_a_real_threshold():
+    c = Cache(semantic=Semantic(mode="on", model="toy", threshold=0.0, guards=[]))
+    c.set("when did I fix my bike", ["doc-bike"], vector=BIKE)
+    assert c.get_similar("chocolate cake", [0.1, 1.0, 0.0]) == ["doc-bike"]  # cosine ~0.1
+
+
+def test_replaced_answer_leaves_no_old_vector_behind():
+    c = cache()
+    c.set("bike", ["doc"], vector=BIKE)
+    assert c.get_similar("a bike", BIKE) == ["doc"]  # index now loaded
+    c.set("bike", [], vector=BIKE)  # now "nothing found": must not be reused by meaning
+    assert c.get_similar("my bike", BIKE_REWORDED) is MISS
+    c.set("bike", ["doc-2"], vector=BIKE)
+    c.set("bike", ["doc-3"], vector=BIKE)
+    assert c.get_similar("my bike", BIKE_REWORDED) == ["doc-3"]
+    assert [len(index) for index in c._indexes.values()] == [1]  # no duplicate slots
+    c.set("bike", ["doc-4"])  # a write without a vector also drops the old one
+    assert c.get_similar("my bike!", BIKE_REWORDED) is MISS
+
+
+def test_pointer_to_a_nothing_found_answer_is_not_served():
+    c = cache()
+    c.set("bike", ["doc"], vector=BIKE)
+    assert c.get_similar("my bike", BIKE_REWORDED) == ["doc"]  # pointer saved
+    c.set("bike", [], vector=BIKE)
+    assert c.get("my bike") is MISS  # "nothing found" is never reused by meaning
+
+
+def test_expired_closest_match_does_not_hide_a_valid_one():
+    t = [0.0]
+    c = cache(ttl=10, clock=lambda: t[0])
+    c.set("when did I fix my bike", ["doc-old"], vector=BIKE)
+    t[0] = 5
+    c.set("when was my bike repaired", ["doc-bike"], vector=BIKE_REWORDED)
+    assert c.get_similar("bike fix date", BIKE) == ["doc-old"]  # index loaded, closest wins
+    t[0] = 12  # the closest has expired, the second-best is still valid
+    assert c.get_similar("bike fixed when", BIKE) == ["doc-bike"]
+    c2 = cache(ttl=10, clock=lambda: t[0])  # same, with the index built after expiry
+    t[0] = 0
+    c2.set("when did I fix my bike", ["doc-old"], vector=BIKE)
+    t[0] = 5
+    c2.set("when was my bike repaired", ["doc-bike"], vector=BIKE_REWORDED)
+    t[0] = 12
+    assert c2.get_similar("bike fixed when", BIKE) == ["doc-bike"]
+
+
 @pytest.mark.parametrize("numpy", [False, True])
 def test_plain_python_and_numpy_agree(monkeypatch, numpy):
     if numpy:
@@ -281,3 +368,13 @@ def test_no_audit_by_default_and_bad_rate():
     assert not c.wants_audit("my bike")
     with pytest.raises(ValueError, match="audit_rate"):
         Semantic(model="m", audit_rate=2)
+
+
+def test_meaning_hit_on_its_own_question_keeps_the_answer():
+    c = cache()
+    c.set("when did I fix my bike", ["doc-bike"], vector=BIKE)
+    # Skipping get() and asking by meaning for the very same question must not overwrite the
+    # saved answer with a pointer to itself.
+    assert c.get_similar("When did I fix my bike?", BIKE) == ["doc-bike"]
+    assert c.get("when did I fix my bike") == ["doc-bike"]
+    assert c.get_similar("when did I fix my bike", BIKE) == ["doc-bike"]

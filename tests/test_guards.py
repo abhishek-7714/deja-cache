@@ -112,6 +112,12 @@ def test_negation_guard(earlier, new, expected):
     ("taxes for 2023", "taxes for 2024", "number"),
     ("first kite flight", "second kite flight", "number"),
     ("bike repair", "bike repair", None),
+    ("kite at -5 degrees", "kite at 5 degrees", "number"),       # the sign counts
+    ("bike pump version 1.2", "bike pump version 2.1", "number"),  # digit order counts
+    ("tax rate 1.5", "tax rate 15", "number"),                    # the decimal point counts
+    ("tax years 2023-2024", "tax years 2023 to 2024", None),      # a dash between is no sign
+    ("kite model x-7 tails", "kite model x 7 tails", None),
+    ("bike pump version 1.2", "is bike pump version 1.2 out yet?", None),
 ])
 def test_number_guard(earlier, new, expected):
     assert number_guard(earlier, new) == expected
